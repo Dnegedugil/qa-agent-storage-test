@@ -1610,7 +1610,7 @@ def check_wave3_install(report: Report) -> None:
 
 
 def check_wave3_launcher(report: Report) -> None:
-    """REQ-INST-001/002/004/005/022, REQ-PROJ-001/002: файл-пускач вне склада."""
+    """REQ-INST-001/002/005/022/027, REQ-PROJ-001/002: файл-пускач вне склада."""
     base = SKLAD_ROOT.parent
     cmd = base / "start.cmd"
     sh = base / "start.sh"
@@ -1637,7 +1637,7 @@ def check_wave3_launcher(report: Report) -> None:
             required_phrases.extend(["install", "new-project"])
         for phrase in required_phrases:
             if phrase not in text:
-                report.fail("REQ-INST-004", title, None,
+                report.fail("REQ-INST-027", title, None,
                             "Файл-пускач не содержит обязательный шаг/действие",
                             phrase, "не найдено")
         if len(text.encode("utf-8")) > 16 * 1024:
@@ -1646,10 +1646,10 @@ def check_wave3_launcher(report: Report) -> None:
     if cmd.is_file():
         raw = cmd.read_bytes()
         text = read_text(cmd) or ""
-        if "Documents\\storage" not in text and "Документы\\storage" not in text:
-            report.fail("REQ-INST-004", "start.cmd", None,
-                        "Не указана постоянная папка склада Windows (Документы\\storage)",
-                        "Документы\\storage", "не найдено")
+        if "%~dp0" not in text and "%CD%" not in text:
+            report.fail("REQ-INST-027", "start.cmd", None,
+                        "Не указана папка склада рядом с местом запуска пускача",
+                        "%~dp0 или %CD%", "не найдено")
         if b"\r\n" not in raw or b"\n" in raw.replace(b"\r\n", b""):
             report.fail("REQ-XPLAT-004", "start.cmd", None,
                         "Файл start.cmd должен использовать переводы строк CRLF для cmd.exe",
@@ -1670,10 +1670,10 @@ def check_wave3_launcher(report: Report) -> None:
                         "chcp 65001", "не найдено")
     if sh.is_file():
         text = read_text(sh) or ""
-        if "HOME/storage" not in text and "$HOME" not in text:
-            report.fail("REQ-INST-004", "start.sh", None,
-                        "Не указана постоянная папка склада в домашней папке",
-                        "$HOME/storage", "не найдено")
+        if 'dirname "$0"' not in text and "$PWD" not in text and "$(pwd)" not in text:
+            report.fail("REQ-INST-027", "start.sh", None,
+                        "Не указана папка склада рядом с местом запуска пускача",
+                        "dirname \"$0\" или pwd", "не найдено")
 
 
 def _make_sync_fixture(tmp: Path) -> tuple[Path, Path, Path]:
