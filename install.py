@@ -880,8 +880,6 @@ def _prompt_install_args(args: argparse.Namespace, action: str) -> tuple[str, st
 
     if action == "Установить":
         print(f"Скачиваю склад… Папка склада: {SKLAD_ROOT}")
-    elif action == "Новый проект":
-        print("Склад уже есть.")
 
     if args.yes:
         return default_project, default_path

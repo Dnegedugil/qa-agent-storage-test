@@ -1462,7 +1462,7 @@ def check_wave3_install(report: Report) -> None:
                         "Действие «Новый проект» завершилось ошибкой",
                         "код 0", f"код {proc.returncode}: {out.strip()[:200]}")
         else:
-            for phrase in ("Склад уже есть", "Готово"):
+            for phrase in ("Готово",):
                 if phrase not in out:
                     report.fail("REQ-PROJ-017", "install.py", None,
                                 "Действие «Новый проект» не вывело обязательное сообщение",
@@ -1640,6 +1640,10 @@ def check_wave3_launcher(report: Report) -> None:
                 report.fail("REQ-INST-027", title, None,
                             "Файл-пускач не содержит обязательный шаг/действие",
                             phrase, "не найдено")
+        if "Склад уже есть" not in text:
+            report.fail("REQ-PROJ-017", title, None,
+                        "Пускач не выводит сообщение «Склад уже есть» для существующего склада",
+                        "Склад уже есть", "не найдено")
         if len(text.encode("utf-8")) > 16 * 1024:
             report.fail("REQ-INST-015", title, None,
                         "Файл-пускач слишком большой", "небольшой файл", f"{len(text.encode('utf-8'))} байт")
