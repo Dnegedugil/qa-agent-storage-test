@@ -2,14 +2,14 @@
 """Установщик склада storage и проверка состояния рабочего стола (verify).
 
 Действия установщика (на русском языке):
-  Установить            интерактивная установка первого проекта (три вопроса)
+  Установить            интерактивная установка первого проекта (два вопроса)
   Новый проект          создание нового проекта desktop/<имя проекта> на готовом складе
   Предложить на склад   публикация локального актива через git-ветку и PR
   Проверить             проверка состояния рабочего стола (verify)
 
 Примеры:
   python install.py --action "Установить" --yes [...]
-  python install.py --action "Новый проект" --project demo --testops 1 --path ./desktop --yes
+  python install.py --action "Новый проект" --project demo --path ./desktop --yes
   python install.py --action "Проверить" [DIR]
   python install.py --verify [DIR]  то же, что «Проверить»
   python install.py --copy-keys FROM KEYS TO
@@ -53,7 +53,6 @@ PROJECT_AGENTS_MD = """# AGENTS.md — проект «{project}»
 Правила проекта дополняют общие правила склада `storage` и не отменяют общие запреты склада.
 
 - Проект: {project}
-- Номер проекта в TestOps: {testops}
 - Помощник открывается из корня этой папки.
 
 ## Локальные правила
@@ -72,7 +71,6 @@ PROJECT_MD = """# Проект «{project}»
 Минимальный контекст проекта.
 
 - Название проекта: {project}
-- Номер проекта в TestOps: {testops}
 - Рабочий стол: `desktop`, папка проекта `{project}`
 
 ## Контекст
@@ -356,7 +354,7 @@ def _print_occupied(project_dir: Path) -> None:
     )
 
 
-def _create_project_structure(project: str, testops: str, desk_dir: Path, project_dir: Path) -> None:
+def _create_project_structure(project: str, desk_dir: Path, project_dir: Path) -> None:
     # Рабочий стол desktop: корень, папки проектов и .gitignore.
     desk_dir.mkdir(parents=True, exist_ok=True)
     _write_if_missing(desk_dir / ".gitignore", DESK_GITIGNORE)
@@ -381,17 +379,17 @@ def _create_project_structure(project: str, testops: str, desk_dir: Path, projec
     ):
         (project_dir / rel).mkdir(parents=True, exist_ok=True)
 
-    _write_if_missing(project_dir / "AGENTS.md", PROJECT_AGENTS_MD.format(project=project, testops=testops))
+    _write_if_missing(project_dir / "AGENTS.md", PROJECT_AGENTS_MD.format(project=project))
     _refresh_opencode_mcp(project_dir)
     _write_if_missing(project_dir / "VERSIONS", "")
     _write_if_missing(project_dir / ".env", _read_env_example())
-    _write_if_missing(project_dir / "docs" / "project.md", PROJECT_MD.format(project=project, testops=testops))
+    _write_if_missing(project_dir / "docs" / "project.md", PROJECT_MD.format(project=project))
     _write_if_missing(project_dir / ".local" / "VERSIONS", "")
 
     _make_executable()
 
 
-def install(project: str, testops: str, desk_dir: Path, *, mode: str = "install") -> int:
+def install(project: str, desk_dir: Path, *, mode: str = "install") -> int:
     """Действие «Установить» (mode='install') или «Новый проект» (mode='new')."""
     error = _validate_project_name(project)
     if error:
@@ -408,7 +406,7 @@ def install(project: str, testops: str, desk_dir: Path, *, mode: str = "install"
 
     if new_project:
         print("Готово. Создаю структуру проекта")
-    _create_project_structure(project, testops, desk_dir, project_dir)
+    _create_project_structure(project, desk_dir, project_dir)
 
     print(f"Проект: {project}")
     print(f"Рабочий стол: {desk_dir}")
@@ -841,7 +839,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "Действия установщика: Установить, Новый проект, Предложить на склад, Проверить.\n\n"
             "Примеры:\n"
             "  python install.py --action \"Установить\"\n"
-            "  python install.py --action \"Новый проект\" --project demo --testops 123 --path ./desktop --yes\n"
+            "  python install.py --action \"Новый проект\" --project demo --path ./desktop --yes\n"
             "  python install.py --action \"Проверить\"\n"
             "  python install.py --verify\n"
             "  python install.py --action \"Предложить на склад\" --asset skills/my-rules --target storage\n"
@@ -850,7 +848,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--action", help="действие установщика: " + ", ".join(ACTIONS))
     parser.add_argument("--project", help="название проекта")
-    parser.add_argument("--testops", help="номер проекта в TestOps")
     parser.add_argument("--path", help="папка рабочего стола desktop")
     parser.add_argument("--yes", action="store_true", help="не задавать вопросов, использовать значения по умолчанию")
     parser.add_argument("--verify", nargs="?", const="", metavar="PROJECT_DIR",
@@ -877,9 +874,8 @@ def _resolve_action(args: argparse.Namespace) -> str | None:
     return "Установить"
 
 
-def _prompt_install_args(args: argparse.Namespace, action: str) -> tuple[str, str, str] | None:
+def _prompt_install_args(args: argparse.Namespace, action: str) -> tuple[str, str] | None:
     default_project = args.project or Path.cwd().name or "project"
-    default_testops = args.testops or "0"
     default_path = args.path or str(SKLAD_ROOT.parent / "desktop")
 
     if action == "Установить":
@@ -888,11 +884,10 @@ def _prompt_install_args(args: argparse.Namespace, action: str) -> tuple[str, st
         print("Склад уже есть.")
 
     if args.yes:
-        return default_project, default_testops, default_path
+        return default_project, default_path
 
     while True:
         project = args.project or _ask("Название проекта", default_project)
-        testops = args.testops or _ask("Номер проекта в TestOps", default_testops)
         path = args.path or _ask("Папка рабочего стола desktop", default_path)
         error = _validate_project_name(project)
         if error:
@@ -908,7 +903,7 @@ def _prompt_install_args(args: argparse.Namespace, action: str) -> tuple[str, st
                 return None
             args.project = None
             continue
-        return project, testops, path
+        return project, path
 
 
 def _publish_action(args: argparse.Namespace) -> int:
@@ -970,9 +965,9 @@ def main(argv: list[str] | None = None) -> int:
     prompted = _prompt_install_args(args, action)
     if prompted is None:
         return 1
-    project, testops, path = prompted
+    project, path = prompted
     mode = "new" if action == "Новый проект" else "install"
-    return install(project, testops, Path(path), mode=mode)
+    return install(project, Path(path), mode=mode)
 
 
 if __name__ == "__main__":

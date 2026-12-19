@@ -844,7 +844,7 @@ def check_runnability(report: Report) -> None:
             try:
                 proc = subprocess.run(
                     [sys.executable, str(install_py), "--project", "smoke",
-                     "--testops", "1", "--path", str(desk), "--yes"],
+                     "--path", str(desk), "--yes"],
                     cwd=tmp, capture_output=True, text=True,
                     encoding="utf-8", errors="replace", timeout=120,
                 )
@@ -1142,7 +1142,7 @@ def check_verify_wave2(report: Report) -> None:
         try:
             proc = subprocess.run(
                 [sys.executable, str(install_py), "--project", "verifyproj",
-                 "--testops", "1", "--path", str(desk), "--yes"],
+                 "--path", str(desk), "--yes"],
                 cwd=tmp_str, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=120,
             )
@@ -1304,7 +1304,7 @@ def check_wave3_install(report: Report) -> None:
         # Действие «Установить»: порядок сообщений, структура и самопроверка (REQ-INST-016, 017, 019-021).
         proc = _run_installer(
             install_py,
-            ["--action", "Установить", "--project", "p1", "--testops", "42",
+            ["--action", "Установить", "--project", "p1",
              "--path", str(desk), "--yes"],
             storage,
         )
@@ -1318,7 +1318,17 @@ def check_wave3_install(report: Report) -> None:
             if phrase not in out:
                 report.fail("REQ-INST-010", "install.py", None,
                             "Установщик не вывел обязательное сообщение", phrase, "не найдено")
+        # Вопрос о номере проекта в TestOps не задаётся (REQ-INST-025).
+        if "--testops" in help_proc.stdout or "Номер проекта в TestOps" in (read_text(install_src) or ""):
+            report.fail("REQ-INST-025", "install.py", None,
+                        "Установщик всё ещё запрашивает номер проекта в TestOps",
+                        "два вопроса: название проекта и папка рабочего стола", "найден вопрос TestOps")
         p1 = desk / "p1"
+        for relpath in ("AGENTS.md", "docs/project.md"):
+            if "TestOps" in (read_text(p1 / relpath) or ""):
+                report.fail("REQ-INST-025", f"desktop/p1/{relpath}", None,
+                            "Шаблон проекта содержит номер проекта в TestOps",
+                            "номер в TestOps не запрашивается", "найдено поле TestOps")
         for relpath in ("skills", "tools", "agents", "processes", "mcp",
                         ".local/skills", ".local/tools", ".local/agents", ".local/processes", ".local/mcp",
                         ".local/VERSIONS", "docs", "VERSIONS", "AGENTS.md", ".env", "opencode.json"):
@@ -1391,7 +1401,7 @@ def check_wave3_install(report: Report) -> None:
         # Повторная установка обновляет блок mcp из описаний трёх уровней (REQ-INST-024).
         proc = _run_installer(
             install_py,
-            ["--action", "Установить", "--project", "p1", "--testops", "42",
+            ["--action", "Установить", "--project", "p1",
              "--path", str(desk), "--yes"],
             storage,
         )
@@ -1420,7 +1430,7 @@ def check_wave3_install(report: Report) -> None:
         _write_test_file(p1 / ".env", "TESTOPS_TOKEN=\n")
         proc = _run_installer(
             install_py,
-            ["--action", "Установить", "--project", "p1", "--testops", "42",
+            ["--action", "Установить", "--project", "p1",
              "--path", str(desk), "--yes"],
             storage,
         )
@@ -1433,26 +1443,35 @@ def check_wave3_install(report: Report) -> None:
                         "Повторный запуск установки перезаписал пользовательский файл",
                         "файл сохранён", "файл изменён")
 
-        # Действие «Новый проект» (REQ-PROJ-001, 002, 009, 014, 015).
+        # Действие «Новый проект» (REQ-PROJ-001, 002, 009, 014, 016).
         before_p1 = _snapshot_tree(p1)
         proc = _run_installer(
             install_py,
-            ["--action", "Новый проект", "--project", "p2", "--testops", "7",
+            ["--action", "Новый проект", "--project", "p2",
              "--path", str(desk), "--yes"],
             storage,
         )
         out = proc.stdout + proc.stderr
         if proc.returncode != 0:
-            report.fail("REQ-PROJ-015", "install.py", None,
+            report.fail("REQ-PROJ-016", "install.py", None,
                         "Действие «Новый проект» завершилось ошибкой",
                         "код 0", f"код {proc.returncode}: {out.strip()[:200]}")
         else:
             for phrase in ("Склад уже есть", "Готово"):
                 if phrase not in out:
-                    report.fail("REQ-PROJ-015", "install.py", None,
+                    report.fail("REQ-PROJ-016", "install.py", None,
                                 "Действие «Новый проект» не вывело обязательное сообщение",
                                 phrase, "не найдено")
+            if "Номер проекта в TestOps" in out:
+                report.fail("REQ-PROJ-016", "install.py", None,
+                            "Действие «Новый проект» запрашивает номер проекта в TestOps",
+                            "два новых вопроса: проект и папка", "найден вопрос TestOps")
             p2 = desk / "p2"
+            for relpath in ("AGENTS.md", "docs/project.md"):
+                if "TestOps" in (read_text(p2 / relpath) or ""):
+                    report.fail("REQ-PROJ-016", f"desktop/p2/{relpath}", None,
+                                "Шаблон нового проекта содержит номер проекта в TestOps",
+                                "номер в TestOps не запрашивается", "найдено поле TestOps")
             for relpath in (".local", ".local/VERSIONS", ".env", "VERSIONS", "opencode.json"):
                 if not (p2 / relpath).exists():
                     report.fail("REQ-PROJ-014", f"desktop/p2/{relpath}", None,
@@ -1483,7 +1502,7 @@ def check_wave3_install(report: Report) -> None:
         before_occ = _snapshot_tree(occupied)
         proc = _run_installer(
             install_py,
-            ["--action", "Новый проект", "--project", "occupied", "--testops", "1",
+            ["--action", "Новый проект", "--project", "occupied",
              "--path", str(desk), "--yes"],
             storage,
         )
@@ -1534,7 +1553,7 @@ def check_wave3_install(report: Report) -> None:
         p_check = desk / "pverify"
         _run_installer(
             install_py,
-            ["--action", "Установить", "--project", "pverify", "--testops", "1",
+            ["--action", "Установить", "--project", "pverify",
              "--path", str(desk), "--yes"],
             storage,
         )
@@ -1606,7 +1625,12 @@ def check_wave3_launcher(report: Report) -> None:
             report.fail("REQ-INST-022", title, None,
                         "В файле-пускаче не зашита ссылка на репозиторий склада",
                         "URL репозитория склада", "не найдено")
-        for phrase in ("install.py", "Установить", "Новый проект", "git clone", "pull"):
+        required_phrases = ["install.py", "git clone", "pull", "--action"]
+        if title == "start.sh":
+            required_phrases.extend(["Установить", "Новый проект"])
+        else:
+            required_phrases.extend(["install", "new-project"])
+        for phrase in required_phrases:
             if phrase not in text:
                 report.fail("REQ-INST-004", title, None,
                             "Файл-пускач не содержит обязательный шаг/действие",
@@ -1615,11 +1639,30 @@ def check_wave3_launcher(report: Report) -> None:
             report.fail("REQ-INST-015", title, None,
                         "Файл-пускач слишком большой", "небольшой файл", f"{len(text.encode('utf-8'))} байт")
     if cmd.is_file():
+        raw = cmd.read_bytes()
         text = read_text(cmd) or ""
         if "Documents\\storage" not in text and "Документы\\storage" not in text:
             report.fail("REQ-INST-004", "start.cmd", None,
                         "Не указана постоянная папка склада Windows (Документы\\storage)",
                         "Документы\\storage", "не найдено")
+        if b"\r\n" not in raw or b"\n" in raw.replace(b"\r\n", b""):
+            report.fail("REQ-XPLAT-004", "start.cmd", None,
+                        "Файл start.cmd должен использовать переводы строк CRLF для cmd.exe",
+                        "CRLF", "есть строки без CRLF")
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            report.fail("REQ-INST-002", "start.cmd", None,
+                        "Файл start.cmd должен быть в кодировке UTF-8 без BOM",
+                        "UTF-8", "ошибка декодирования")
+        if raw.startswith(codecs.BOM_UTF8):
+            report.fail("REQ-INST-002", "start.cmd", None,
+                        "Файл start.cmd не должен содержать BOM (cmd.exe ломает первую строку)",
+                        "UTF-8 без BOM", "есть BOM")
+        if b"chcp 65001" not in raw:
+            report.fail("REQ-INST-002", "start.cmd", None,
+                        "Файл start.cmd должен переключать консоль в UTF-8 для русского текста",
+                        "chcp 65001", "не найдено")
     if sh.is_file():
         text = read_text(sh) or ""
         if "HOME/storage" not in text and "$HOME" not in text:
