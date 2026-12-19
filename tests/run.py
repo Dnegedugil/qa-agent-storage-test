@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import hashlib
 import importlib.util
 import json
 import os
@@ -32,10 +33,10 @@ SKLAD_ROOT = Path(__file__).resolve().parent.parent
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 VERSIONS_LINE_RE = re.compile(
-    r"^(skills|tools|agents|processes)/([a-z0-9][a-z0-9_-]*) ([1-9]\d*)$"
+    r"^(skills|tools|agents|processes|mcp)/([a-z0-9][a-z0-9_-]*) ([1-9]\d*)$"
 )
 KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-KINDS = ("skills", "tools", "agents", "processes")
+KINDS = ("skills", "tools", "agents", "processes", "mcp")
 DATE_RE = re.compile(r"\b(?:20\d{2}-\d{2}-\d{2}|\d{2}\.\d{2}\.20\d{2})\b")
 
 REQUIRED_FILES = (
@@ -52,7 +53,7 @@ REQUIRED_FILES = (
     "bin/qa.cmd",
     "bin/qa",
 )
-REQUIRED_DIRS = ("skills", "tools", "agents", "processes", "docs", "tests")
+REQUIRED_DIRS = ("skills", "tools", "agents", "processes", "mcp", "docs", "tests")
 
 VERSION_IN_PACKAGE_RE = re.compile(r"^(version|versions|hash)(\.|$)", re.IGNORECASE)
 VERSION_MARKER_RE = re.compile(
@@ -192,11 +193,11 @@ def check_names(report: Report) -> None:
             name = folder.name
             relpath = f"{kind}/{name}"
             if name.startswith("my-"):
-                report.fail("REQ-SKLAD-031", relpath, None,
+                report.fail("REQ-SKLAD-042" if kind == "mcp" else "REQ-SKLAD-031", relpath, None,
                             "На складе запрещены имена активов с префиксом my-",
                             "имя без my-", name)
             if len(name) < 1 or len(name) > 40 or not NAME_RE.match(name):
-                report.fail("REQ-SKLAD-031", relpath, None,
+                report.fail("REQ-SKLAD-042" if kind == "mcp" else "REQ-SKLAD-031", relpath, None,
                             "Имя папки актива не соответствует форме ^[a-z0-9][a-z0-9_-]*$ (длина 1-40)",
                             "строчные латинские буквы, цифры, _ и -", name)
             names_by_kind[kind].add(name)
@@ -207,7 +208,7 @@ def check_names(report: Report) -> None:
             owners.setdefault(name, set()).add(kind)
     for name, kinds in sorted(owners.items()):
         if len(kinds) > 1:
-            report.warn("REQ-SKLAD-034", name, None,
+            report.warn("REQ-SKLAD-042" if "mcp" in kinds else "REQ-SKLAD-034", name, None,
                         "Имя актива совпадает у активов разных видов: " + ", ".join(sorted(kinds)),
                         "предупреждение человеку", "совпадение имени")
 
@@ -275,6 +276,70 @@ def check_assets(report: Report) -> None:
             report.fail("REQ-SKLAD-037", f"tools/{action}", None,
                         "У инструмента нет ссылающейся памятки (qa " + action + ")",
                         "памятка с действием qa " + action, "ссылающаяся памятка не найдена")
+
+    # MCP-описания: mcp/<имя>/mcp.json с полями name, url, tokenEnv (REQ-SKLAD-040, 043, REQ-SEC-023).
+    for folder in asset_dirs("mcp"):
+        relpath = f"mcp/{folder.name}/mcp.json"
+        manifest = folder / "mcp.json"
+        if not manifest.is_file():
+            report.fail("REQ-SKLAD-040", f"mcp/{folder.name}", None,
+                        "В папке MCP-описания нет mcp.json", "mcp.json", "файл отсутствует")
+            continue
+        text = read_text(manifest)
+        if text is None:
+            report.fail("REQ-SKLAD-040", relpath, None,
+                        "mcp.json не читается как UTF-8", "UTF-8", "ошибка чтения")
+            continue
+        try:
+            data = json.loads(text)
+        except Exception as exc:  # noqa: BLE001
+            report.fail("REQ-SKLAD-040", relpath, None,
+                        "mcp.json не разбирается как JSON", "JSON-объект", str(exc))
+            continue
+        if not isinstance(data, dict):
+            report.fail("REQ-SKLAD-040", relpath, None,
+                        "mcp.json должен быть JSON-объектом", "объект", type(data).__name__)
+            continue
+        required_fields = {"name", "url", "tokenEnv"}
+        extra = set(data) - required_fields
+        missing = required_fields - set(data)
+        if extra:
+            report.fail("REQ-SKLAD-040", relpath, None,
+                        "MCP-описание содержит лишние поля: " + ", ".join(sorted(extra)),
+                        "только name, url, tokenEnv", ", ".join(sorted(extra)))
+        if missing:
+            report.fail("REQ-SKLAD-040", relpath, None,
+                        "MCP-описание не содержит обязательных полей: " + ", ".join(sorted(missing)),
+                        "name, url, tokenEnv", "поля отсутствуют")
+        if data.get("name") != folder.name:
+            report.fail("REQ-SKLAD-040", relpath, None,
+                        "Поле name не совпадает с именем папки MCP-описания",
+                        folder.name, str(data.get("name"))[:80])
+        url = data.get("url")
+        if not isinstance(url, str) or not url.strip():
+            report.fail("REQ-SKLAD-040", relpath, None,
+                        "Поле url должно быть непустым адресом", "непустой адрес", "пусто/не строка")
+        elif "://" in url and "@" in url.split("://", 1)[1].split("/", 1)[0]:
+            report.fail("REQ-SEC-023", relpath, None,
+                        "MCP-описание содержит учётные данные в адресе",
+                        "адрес без учётных данных", "учётные данные в адресе")
+        token_env = data.get("tokenEnv")
+        if not isinstance(token_env, str) or not KEY_RE.match(token_env):
+            report.fail("REQ-SKLAD-040", relpath, None,
+                        "Поле tokenEnv должно быть именем переменной по форме ^[A-Za-z_][A-Za-z0-9_]*$",
+                        "имя переменной токена", "неверное имя переменной")
+        # Литеральные секреты в mcp.json (REQ-SEC-023): значения не выводятся.
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if ENV_ASSIGN_RE.search(line):
+                report.fail("REQ-SEC-023", relpath, lineno,
+                            "Литеральное значение секрета в MCP-описании (значение не выводится)",
+                            "только имя переменной токена", "найдено присваивание с непустым значением")
+            for pattern, title in SECRET_PATTERNS:
+                if pattern.search(line):
+                    report.fail("REQ-SEC-023", relpath, lineno,
+                                f"Обнаружен литеральный секрет в MCP-описании: {title} (значение не выводится)",
+                                "секретов нет", title)
+                    break
 
     # Нет файлов версии/хеша и номеров версии внутри папок активов (REQ-POLICY-020).
     for kind in KINDS:
@@ -796,8 +861,8 @@ def check_runnability(report: Report) -> None:
                     for expected in (
                         "AGENTS.md", "opencode.json", "VERSIONS", ".env", "docs/project.md",
                         ".local/VERSIONS", ".local/skills", ".local/tools",
-                        ".local/agents", ".local/processes", "skills", "tools",
-                        "agents", "processes",
+                        ".local/agents", ".local/processes", ".local/mcp",
+                        "skills", "tools", "agents", "processes", "mcp",
                     ):
                         if not (project_dir / expected).exists():
                             report.fail("REQ-SKLAD-025", f"install.py -> desktop/smoke/{expected}", None,
@@ -1145,6 +1210,676 @@ def check_verify_wave2(report: Report) -> None:
 
 
 # --------------------------------------------------------------------------
+# Волна 3: поставка, версии и обслуживание
+# (REQ-VER, REQ-SYNC, REQ-INST, REQ-PROJ, REQ-VERIFY)
+# --------------------------------------------------------------------------
+
+WAVE3_AGENT_PHRASES = (
+    ("REQ-VER-005", "Любое принятое изменение склада влечёт новый номер версии"),
+    ("REQ-SYNC-013", "Синхронизация никогда не выполняется молча"),
+    ("REQ-SYNC-017", "слиянием (merge)"),
+    ("REQ-SYNC-018", "не выбирай сторону сам"),
+    ("REQ-SYNC-020", "отдельную git-ветку и PR"),
+    ("REQ-SYNC-021", "отдельную ветку не создаёт"),
+    ("REQ-SYNC-022", "копия для отката"),
+    ("REQ-INST-023", "«Установить», «Новый проект», «Предложить на склад», «Проверить»"),
+)
+
+
+def _snapshot_tree(root: Path) -> dict[str, str]:
+    if not root.is_dir():
+        return {}
+    result: dict[str, str] = {}
+    for path in iter_files(root):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            data = b"<unreadable>"
+        result[path.relative_to(root).as_posix()] = hashlib.sha256(data).hexdigest()
+    return result
+
+
+def check_wave3_schema(report: Report) -> None:
+    """REQ-VER-001, REQ-VER-005, REQ-VER-011: VERSION только в корне, правила в AGENTS."""
+    for path in iter_files(SKLAD_ROOT):
+        relpath = rel(path)
+        if relpath in ("VERSION", "VERSIONS"):
+            continue
+        if path.name in ("VERSION", "VERSIONS") or path.name.upper().startswith(("VERSION.", "VERSIONS.")):
+            report.fail("REQ-VER-001", relpath, None,
+                        "Номер версии склада должен храниться только в файле VERSION в корне",
+                        "только VERSION в корне", path.name)
+
+    agents_text = read_text(SKLAD_ROOT / "AGENTS.md") or ""
+    for check_id, phrase in WAVE3_AGENT_PHRASES:
+        if phrase not in agents_text:
+            report.fail(check_id, "AGENTS.md", None,
+                        "Не зафиксировано правило волны 3", phrase, "правило не найдено")
+
+    howto = read_text(SKLAD_ROOT / "docs" / "how-to-start.md") or ""
+    for action in ("Установить", "Новый проект", "Предложить на склад", "Проверить"):
+        if action not in howto:
+            report.fail("REQ-INST-023", "docs/how-to-start.md", None,
+                        "Не описано действие установщика на русском языке",
+                        action, "действие не найдено")
+
+
+def _run_installer(install_py: Path, args: list[str], cwd: Path,
+                   stdin_devnull: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(install_py), *args],
+        cwd=str(cwd), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=120,
+        stdin=subprocess.DEVNULL if stdin_devnull else None,
+    )
+
+
+def check_wave3_install(report: Report) -> None:
+    """REQ-INST-*, REQ-PROJ-*, REQ-VERIFY-*: действия установщика и verify."""
+    install_src = SKLAD_ROOT / "install.py"
+    if not install_src.is_file():
+        return
+    with tempfile.TemporaryDirectory(prefix="qa_wave3_install_") as tmp_str:
+        tmp = Path(tmp_str)
+        storage = tmp / "storage"
+        try:
+            shutil.copytree(
+                SKLAD_ROOT, storage,
+                ignore=shutil.ignore_patterns(".git", "__pycache__", ".local", ".cache"),
+            )
+        except OSError as exc:
+            report.fail("REQ-INST-016", "install.py", None,
+                        f"Не удалось подготовить временный склад: {exc}", "склад скопирован", "ошибка")
+            return
+        install_py = storage / "install.py"
+        desk = tmp / "desktop"
+
+        # Действия установщика объявлены на русском языке (REQ-INST-023).
+        help_proc = _run_installer(install_py, ["--help"], tmp)
+        for action in ("Установить", "Новый проект", "Предложить на склад", "Проверить"):
+            if action not in help_proc.stdout:
+                report.fail("REQ-INST-023", "install.py", None,
+                            "В справке установщика нет названия действия", action, "не найдено")
+
+        # Действие «Установить»: порядок сообщений, структура и самопроверка (REQ-INST-016, 017, 019-021).
+        proc = _run_installer(
+            install_py,
+            ["--action", "Установить", "--project", "p1", "--testops", "42",
+             "--path", str(desk), "--yes"],
+            storage,
+        )
+        out = proc.stdout + proc.stderr
+        if proc.returncode != 0:
+            report.fail("REQ-INST-016", "install.py", None,
+                        "Действие «Установить» завершилось ошибкой",
+                        "код 0", f"код {proc.returncode}: {out.strip()[:200]}")
+            return
+        for phrase in ("Скачиваю склад…", "Готово. Откройте папку"):
+            if phrase not in out:
+                report.fail("REQ-INST-010", "install.py", None,
+                            "Установщик не вывел обязательное сообщение", phrase, "не найдено")
+        p1 = desk / "p1"
+        for relpath in ("skills", "tools", "agents", "processes", "mcp",
+                        ".local/skills", ".local/tools", ".local/agents", ".local/processes", ".local/mcp",
+                        ".local/VERSIONS", "docs", "VERSIONS", "AGENTS.md", ".env", "opencode.json"):
+            if not (p1 / relpath).exists():
+                report.fail("REQ-INST-017", f"desktop/p1/{relpath}", None,
+                            "Установщик не создал обязательный элемент стола",
+                            "элемент создан", "элемент отсутствует")
+        if (desk / "storage").exists():
+            report.fail("REQ-INST-017", "install.py", None,
+                        "Выданная копия склада не должна создаваться рядом со столом",
+                        "копии склада нет", "копия создана")
+        try:
+            opencode = load_jsonc(read_text(p1 / "opencode.json") or "")
+        except Exception as exc:  # noqa: BLE001
+            report.fail("REQ-INST-017", "desktop/p1/opencode.json", None,
+                        f"opencode.json не разбирается: {exc}", "JSON", "ошибка")
+        else:
+            if not isinstance(opencode, dict):
+                report.fail("REQ-INST-017", "desktop/p1/opencode.json", None,
+                            "opencode.json должен быть объектом", "объект", "не объект")
+            else:
+                for block, paths in (
+                    ("skills", {".local/skills", "skills", "../../storage/skills"}),
+                    ("agents", {".local/agents", "agents", "../../storage/agents"}),
+                    ("processes", {".local/processes", "processes", "../../storage/processes"}),
+                ):
+                    value = opencode.get(block)
+                    if not isinstance(value, dict) or set(value.values()) != paths:
+                        report.fail("REQ-INST-020", "desktop/p1/opencode.json", None,
+                                    f"Блок {block} должен подключать активы трёх уровней",
+                                    str(sorted(paths)), str(value))
+                instructions = opencode.get("instructions")
+                if not isinstance(instructions, list) or "../../storage/AGENTS.md" not in instructions:
+                    report.fail("REQ-INST-017", "desktop/p1/opencode.json", None,
+                                "instructions должен ссылаться на ../../storage/AGENTS.md",
+                                "../../storage/AGENTS.md", str(instructions))
+                mcp_block = opencode.get("mcp")
+                if not isinstance(mcp_block, dict) or "testops" not in mcp_block:
+                    report.fail("REQ-INST-024", "desktop/p1/opencode.json", None,
+                                "Блок mcp должен быть сформирован из MCP-описаний трёх уровней (склад: testops)",
+                                "testops из storage/mcp", str(mcp_block))
+                elif mcp_block.get("testops") != {"url": "https://testops.example.com/mcp", "tokenEnv": "TESTOPS_TOKEN"}:
+                    report.fail("REQ-INST-024", "desktop/p1/opencode.json", None,
+                                "Блок mcp содержит неверные поля MCP-описания testops",
+                                "url и tokenEnv", str(mcp_block.get("testops")))
+
+        # MCP-описания трёх уровней и приоритет .local -> проект -> склад (REQ-WS-030, 032, REQ-INST-024).
+        for relpath in ("mcp", ".local/mcp"):
+            if not (p1 / relpath).is_dir():
+                report.fail("REQ-INST-024", f"desktop/p1/{relpath}", None,
+                            "Установщик не создал папку MCP-описаний", "папка создана", "папка отсутствует")
+        _write_test_file(
+            p1 / ".local" / "mcp" / "testops" / "mcp.json",
+            json.dumps({"name": "testops", "url": "https://local.example.com/mcp",
+                        "tokenEnv": "LOCAL_TOKEN"}, ensure_ascii=False) + "\n",
+        )
+        _write_test_file(
+            p1 / "mcp" / "testops" / "mcp.json",
+            json.dumps({"name": "testops", "url": "https://project.example.com/mcp",
+                        "tokenEnv": "PROJECT_TOKEN"}, ensure_ascii=False) + "\n",
+        )
+        _write_test_file(
+            p1 / "VERSIONS",
+            "mcp/testops 1\n",
+        )
+        _write_test_file(
+            p1 / ".local" / "VERSIONS",
+            "mcp/testops 1\n",
+        )
+        # Повторная установка обновляет блок mcp из описаний трёх уровней (REQ-INST-024).
+        proc = _run_installer(
+            install_py,
+            ["--action", "Установить", "--project", "p1", "--testops", "42",
+             "--path", str(desk), "--yes"],
+            storage,
+        )
+        if proc.returncode != 0:
+            report.fail("REQ-INST-024", "install.py", None,
+                        "Повторная установка с MCP-описаниями завершилась ошибкой",
+                        "код 0", f"код {proc.returncode}")
+        else:
+            try:
+                opencode2 = load_jsonc(read_text(p1 / "opencode.json") or "")
+            except Exception:  # noqa: BLE001
+                opencode2 = None
+            mcp2 = opencode2.get("mcp") if isinstance(opencode2, dict) else None
+            expected_local = {"url": "https://local.example.com/mcp", "tokenEnv": "LOCAL_TOKEN"}
+            if not isinstance(mcp2, dict) or mcp2.get("testops") != expected_local:
+                report.fail("REQ-INST-024", "desktop/p1/opencode.json", None,
+                            "Блок mcp не обновлён по приоритету .local -> проект -> склад",
+                            str(expected_local), str(mcp2))
+        shutil.rmtree(p1 / ".local" / "mcp" / "testops", ignore_errors=True)
+        shutil.rmtree(p1 / "mcp" / "testops", ignore_errors=True)
+        _write_test_file(p1 / "VERSIONS", "")
+        _write_test_file(p1 / ".local" / "VERSIONS", "")
+
+        # Повторный запуск установки безопасен (REQ-INST-011).
+        _write_test_file(p1 / "AGENTS.md", (read_text(p1 / "AGENTS.md") or "") + "\n<preserved>\n")
+        _write_test_file(p1 / ".env", "TESTOPS_TOKEN=\n")
+        proc = _run_installer(
+            install_py,
+            ["--action", "Установить", "--project", "p1", "--testops", "42",
+             "--path", str(desk), "--yes"],
+            storage,
+        )
+        if proc.returncode != 0:
+            report.fail("REQ-INST-011", "install.py", None,
+                        "Повторный запуск установки завершился ошибкой",
+                        "код 0", f"код {proc.returncode}")
+        elif "<preserved>" not in (read_text(p1 / "AGENTS.md") or ""):
+            report.fail("REQ-INST-011", "install.py", None,
+                        "Повторный запуск установки перезаписал пользовательский файл",
+                        "файл сохранён", "файл изменён")
+
+        # Действие «Новый проект» (REQ-PROJ-001, 002, 009, 014, 015).
+        before_p1 = _snapshot_tree(p1)
+        proc = _run_installer(
+            install_py,
+            ["--action", "Новый проект", "--project", "p2", "--testops", "7",
+             "--path", str(desk), "--yes"],
+            storage,
+        )
+        out = proc.stdout + proc.stderr
+        if proc.returncode != 0:
+            report.fail("REQ-PROJ-015", "install.py", None,
+                        "Действие «Новый проект» завершилось ошибкой",
+                        "код 0", f"код {proc.returncode}: {out.strip()[:200]}")
+        else:
+            for phrase in ("Склад уже есть", "Готово"):
+                if phrase not in out:
+                    report.fail("REQ-PROJ-015", "install.py", None,
+                                "Действие «Новый проект» не вывело обязательное сообщение",
+                                phrase, "не найдено")
+            p2 = desk / "p2"
+            for relpath in (".local", ".local/VERSIONS", ".env", "VERSIONS", "opencode.json"):
+                if not (p2 / relpath).exists():
+                    report.fail("REQ-PROJ-014", f"desktop/p2/{relpath}", None,
+                                "Новый проект не получил собственную личную историю/файлы",
+                                relpath, "отсутствует")
+            if (desk / "storage").exists():
+                report.fail("REQ-PROJ-009", "install.py", None,
+                            "Новый проект создал копию склада", "копии нет", "копия создана")
+            if _snapshot_tree(p1) != before_p1:
+                report.fail("REQ-PROJ-014", "install.py", None,
+                            "Создание нового проекта изменило файлы другого проекта",
+                            "файлы p1 не изменены", "изменения есть")
+            if "TESTOPS_TOKEN=" in (read_text(p2 / ".env") or "") and \
+                    "TESTOPS_TOKEN=secret" in (read_text(p2 / ".env") or ""):
+                report.fail("REQ-PROJ-012", "desktop/p2/.env", None,
+                            "Ключи нового проекта не должны переноситься автоматически",
+                            "пустой .env", "значение перенесено")
+            env_text = read_text(p2 / ".env") or ""
+            if any("=" in line and not line.startswith("#") and line.split("=", 1)[1] != ""
+                   for line in env_text.splitlines()):
+                report.fail("REQ-PROJ-012", "desktop/p2/.env", None,
+                            "Новый проект должен получать .env по образцу с пустыми значениями",
+                            "пустые значения", "есть значение")
+
+        # Занятая папка проекта (REQ-PROJ-013).
+        occupied = desk / "occupied"
+        _write_test_file(occupied / "keep.txt", "keep\n")
+        before_occ = _snapshot_tree(occupied)
+        proc = _run_installer(
+            install_py,
+            ["--action", "Новый проект", "--project", "occupied", "--testops", "1",
+             "--path", str(desk), "--yes"],
+            storage,
+        )
+        out = proc.stdout + proc.stderr
+        if proc.returncode == 0 or "папка занята" not in out.lower():
+            report.fail("REQ-PROJ-013", "install.py", None,
+                        "Занятая папка проекта не отклонена с сообщением «папка занята»",
+                        "ненулевой код и сообщение «папка занята»",
+                        f"код {proc.returncode}: {out.strip()[:160]}")
+        if _snapshot_tree(occupied) != before_occ:
+            report.fail("REQ-PROJ-013", "install.py", None,
+                        "В занятую папку проекта что-то дописано",
+                        "папка не изменена", "появились изменения")
+
+        # Проверка «Проверить» (verify): ничего не изменяет, ключи без значений (REQ-VERIFY-002/004/006/009).
+        marker_value = "wave3_marker_987"
+        _write_test_file(p1 / ".env", f"TESTOPS_TOKEN={marker_value}\n")
+        before_verify = _snapshot_tree(p1)
+        vproc = _run_installer(
+            install_py,
+            ["--action", "Проверить", "--verify", str(p1), "--sklad", str(storage)],
+            p1,
+        )
+        vout = vproc.stdout + vproc.stderr
+        if vproc.returncode != 0:
+            report.fail("REQ-VERIFY-003", "install.py", None,
+                        "verify не прошёл на исправном столе",
+                        "код 0", f"код {vproc.returncode}: {vout.strip()[:200]}")
+        if marker_value in vout:
+            report.fail("REQ-VERIFY-004", "install.py", None,
+                        "verify вывел значение ключа",
+                        "только «задан / не задан»", "значение в выводе")
+        if "задан" not in vout:
+            report.fail("REQ-VERIFY-004", "install.py", None,
+                        "verify не показал состояние ключа «задан»", "задан", "не найдено")
+        if "Проверка рантайма и зависимостей не выполняется" not in vout:
+            report.fail("REQ-VERIFY-009", "install.py", None,
+                        "verify не зафиксировал, что рантайм и зависимости не проверяются",
+                        "сообщение в выводе", "не найдено")
+        if "Доступы" not in vout:
+            report.fail("REQ-VERIFY-006", "install.py", None,
+                        "Действие «Проверить» не содержит раздел доступов", "Доступы", "не найдено")
+        if _snapshot_tree(p1) != before_verify:
+            report.fail("REQ-VERIFY-002", "install.py", None,
+                        "verify изменил состояние рабочего стола", "состояние не изменилось", "есть изменения")
+
+        # verify ловит отсутствие элементов и записей agents/processes на трёх уровнях.
+        p_check = desk / "pverify"
+        _run_installer(
+            install_py,
+            ["--action", "Установить", "--project", "pverify", "--testops", "1",
+             "--path", str(desk), "--yes"],
+            storage,
+        )
+        shutil.rmtree(p_check / "agents", ignore_errors=True)
+        vproc = _run_installer(
+            install_py,
+            ["--action", "Проверить", "--verify", str(p_check), "--sklad", str(storage)],
+            p_check,
+        )
+        if vproc.returncode == 0 or "agents" not in (vproc.stdout + vproc.stderr):
+            report.fail("REQ-VERIFY-003", "install.py", None,
+                        "verify не выявил отсутствие обязательной папки agents/",
+                        "FAIL с упоминанием agents", (vproc.stdout + vproc.stderr).strip()[:160])
+
+        (p_check / "agents").mkdir(parents=True, exist_ok=True)
+        _write_test_file(p_check / "agents" / "agent-x" / "README.md", "agent\n")
+        vproc = _run_installer(
+            install_py,
+            ["--action", "Проверить", "--verify", str(p_check), "--sklad", str(storage)],
+            p_check,
+        )
+        vout = vproc.stdout + vproc.stderr
+        if vproc.returncode == 0 or "agents/agent-x" not in vout:
+            report.fail("REQ-VERIFY-009", "install.py", None,
+                        "verify не выявил отсутствие записи agents/agent-x в VERSIONS",
+                        "FAIL с упоминанием agents/agent-x", vout.strip()[:160])
+        _write_test_file(p_check / "VERSIONS", "agents/agent-x 1\n")
+        vproc = _run_installer(
+            install_py,
+            ["--action", "Проверить", "--verify", str(p_check), "--sklad", str(storage)],
+            p_check,
+        )
+        if vproc.returncode != 0:
+            report.fail("REQ-VERIFY-009", "install.py", None,
+                        "verify не принял корректную запись agents/agent-x",
+                        "код 0", f"код {vproc.returncode}: {(vproc.stdout + vproc.stderr)[:160]}")
+
+        # Ключи при некорректном .env: значение не выводится (REQ-INST-014).
+        _write_test_file(p_check / ".env", f"TESTOPS_TOKEN = {marker_value}\n")
+        vproc = _run_installer(
+            install_py,
+            ["--action", "Проверить", "--verify", str(p_check), "--sklad", str(storage)],
+            p_check,
+        )
+        if marker_value in (vproc.stdout + vproc.stderr):
+            report.fail("REQ-INST-014", "install.py", None,
+                        "Установщик/verify вывел значение секрета при ошибке .env",
+                        "значение не выводится", "значение в выводе")
+
+
+def check_wave3_launcher(report: Report) -> None:
+    """REQ-INST-001/002/004/005/022, REQ-PROJ-001/002: файл-пускач вне склада."""
+    base = SKLAD_ROOT.parent
+    cmd = base / "start.cmd"
+    sh = base / "start.sh"
+    if not cmd.is_file() and not sh.is_file():
+        return  # пускач не входит в склад; проверяется, когда лежит рядом
+    if (SKLAD_ROOT / "start.cmd").exists() or (SKLAD_ROOT / "start.sh").exists():
+        report.fail("REQ-INST-001", "start.cmd", None,
+                    "Файл-пускач не должен входить в склад", "вне склада", "внутри склада")
+    url_re = re.compile(r"https://[^\s\"']+\.git")
+    for path, title in ((cmd, "start.cmd"), (sh, "start.sh")):
+        if not path.is_file():
+            report.fail("REQ-INST-002", title, None,
+                        "Нет файла-пускача для платформы", title, "не найден")
+            continue
+        text = read_text(path) or ""
+        if not url_re.search(text):
+            report.fail("REQ-INST-022", title, None,
+                        "В файле-пускаче не зашита ссылка на репозиторий склада",
+                        "URL репозитория склада", "не найдено")
+        for phrase in ("install.py", "Установить", "Новый проект", "git clone", "pull"):
+            if phrase not in text:
+                report.fail("REQ-INST-004", title, None,
+                            "Файл-пускач не содержит обязательный шаг/действие",
+                            phrase, "не найдено")
+        if len(text.encode("utf-8")) > 16 * 1024:
+            report.fail("REQ-INST-015", title, None,
+                        "Файл-пускач слишком большой", "небольшой файл", f"{len(text.encode('utf-8'))} байт")
+    if cmd.is_file():
+        text = read_text(cmd) or ""
+        if "Documents\\storage" not in text and "Документы\\storage" not in text:
+            report.fail("REQ-INST-004", "start.cmd", None,
+                        "Не указана постоянная папка склада Windows (Документы\\storage)",
+                        "Документы\\storage", "не найдено")
+    if sh.is_file():
+        text = read_text(sh) or ""
+        if "HOME/storage" not in text and "$HOME" not in text:
+            report.fail("REQ-INST-004", "start.sh", None,
+                        "Не указана постоянная папка склада в домашней папке",
+                        "$HOME/storage", "не найдено")
+
+
+def _make_sync_fixture(tmp: Path) -> tuple[Path, Path, Path]:
+    """Создаёт временные склад и проект для проверок sync-assets."""
+    storage = tmp / "storage"
+    desk = tmp / "desktop"
+    project = desk / "proj"
+    _write_test_file(storage / "AGENTS.md", "# storage\n")
+    _write_test_file(storage / "VERSION", "1.0.0\n")
+    _write_test_file(
+        storage / "VERSIONS",
+        "skills/base 5\nagents/agent-base 2\nprocesses/proc-base 1\n",
+    )
+    _write_test_file(storage / "skills" / "base" / "SKILL.md", "local base\n")
+    _write_test_file(storage / "skills" / "base" / "new.txt", "new cloud file\n")
+    _write_test_file(storage / "agents" / "agent-base" / "agent.md", "cloud agent\n")
+    _write_test_file(storage / "processes" / "proc-base" / "flow.md", "same flow\n")
+    _write_test_file(
+        project / "AGENTS.md", "# AGENTS.md — тестовый проект\n",
+    )
+    _write_test_file(project / "opencode.json", "{}\n")
+    _write_test_file(project / "VERSIONS", "skills/proj-base 3\n")
+    _write_test_file(
+        project / ".local" / "VERSIONS",
+        "skills/my-base 2-1\n"
+        "agents/my-agent-base 2-1\n"
+        "processes/my-proc-base 1-1\n"
+        "skills/personal-skill 2\n",
+    )
+    _write_test_file(project / ".local" / "skills" / "my-base" / "SKILL.md", "local base\n")
+    _write_test_file(project / ".local" / "skills" / "my-base" / "local-only.txt", "local\n")
+    _write_test_file(project / ".local" / "agents" / "my-agent-base" / "agent.md", "local agent changed\n")
+    _write_test_file(project / ".local" / "processes" / "my-proc-base" / "flow.md", "same flow\n")
+    _write_test_file(project / ".local" / "skills" / "personal-skill" / "SKILL.md", "personal\n")
+    _write_test_file(project / ".cache" / ".gitkeep", "")
+    for rel in (".local/tools", "tools", "skills", "agents", "processes", "docs"):
+        (project / rel).mkdir(parents=True, exist_ok=True)
+    tool = storage / "tools" / "sync-assets" / "run.py"
+    _write_test_file(tool, read_text(SKLAD_ROOT / "tools" / "sync-assets" / "run.py") or "")
+    return storage, desk, project
+
+
+def _run_sync_tool(storage: Path, project: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    tool = storage / "tools" / "sync-assets" / "run.py"
+    return subprocess.run(
+        [sys.executable, str(tool), *args],
+        cwd=str(project), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+def check_wave3_sync(report: Report) -> None:
+    """REQ-SYNC-*: проверка версий, хеш на лету, синхронизация, откат, публикация."""
+    tool_src = SKLAD_ROOT / "tools" / "sync-assets" / "run.py"
+    if not tool_src.is_file():
+        return
+    with tempfile.TemporaryDirectory(prefix="qa_wave3_sync_") as tmp_str:
+        tmp = Path(tmp_str)
+        storage, desk, project = _make_sync_fixture(tmp)
+
+        # Проверка облачных версий: справка за все пропущенные версии и вопрос (REQ-SYNC-008/009/012).
+        before = _snapshot_tree(project)
+        proc = _run_sync_tool(storage, project, ["check"])
+        out = proc.stdout + proc.stderr
+        if proc.returncode != 0:
+            report.fail("REQ-SYNC-008", "tools/sync-assets/run.py", None,
+                        "Проверка облачных версий завершилась ошибкой",
+                        "код 0", f"код {proc.returncode}: {out.strip()[:160]}")
+        for expected in ("2-1", "в облаке 5", "Версия 3", "Версия 4", "Версия 5",
+                         "Синхронизировать с облачной версией?"):
+            if expected not in out:
+                report.fail("REQ-SYNC-009", "tools/sync-assets/run.py", None,
+                            "Проверка не показала справку/вопрос за пропущенные версии",
+                            expected, out.strip()[:200])
+        if "agents/my-agent-base" not in out or "опубликовать" not in out \
+                or "поднять локальный номер" not in out:
+            report.fail("REQ-SYNC-012", "tools/sync-assets/run.py", None,
+                        "Проверка не обнаружила локальные изменения или не предложила публикацию",
+                        "agents/my-agent-base, предложение поднять номер и опубликовать", out.strip()[:200])
+        if "personal-skill" in out:
+            report.fail("REQ-SYNC-014", "tools/sync-assets/run.py", None,
+                        "Личная запись без облачной пары не должна участвовать в сверке",
+                        "не участвует", "упомянута в сверке")
+        if _snapshot_tree(project) != before:
+            report.fail("REQ-SYNC-008", "tools/sync-assets/run.py", None,
+                        "Проверка облачных версий изменила состояние проекта",
+                        "ничего не изменено", "есть изменения")
+
+        jproc = _run_sync_tool(storage, project, ["check", "--json"])
+        try:
+            payload = json.loads(jproc.stdout)
+        except Exception:  # noqa: BLE001
+            payload = None
+        if not isinstance(payload, dict) or not isinstance(payload.get("updates"), list) \
+                or len(payload["updates"]) != 1:
+            report.fail("REQ-SYNC-009", "tools/sync-assets/run.py", None,
+                        "Режим --json не содержит данные о сверке версий",
+                        "JSON с одним обновлением", jproc.stdout.strip()[:160])
+
+        # Синхронизация не выполняется молча (REQ-SYNC-013).
+        before = _snapshot_tree(project)
+        proc = _run_sync_tool(storage, project, ["sync", "skills/my-base"])
+        out = proc.stdout + proc.stderr
+        if "Синхронизировать с облачной версией?" not in out or _snapshot_tree(project) != before:
+            report.fail("REQ-SYNC-013", "tools/sync-assets/run.py", None,
+                        "Синхронизация без согласия человека изменила проект или не задала вопрос",
+                        "вопрос и отсутствие изменений", out.strip()[:200])
+
+        # Конфликт: сторона не выбирается, изменения не применяются (REQ-SYNC-018).
+        _write_test_file(storage / "skills" / "base" / "new.txt", "new cloud file\n")
+        _write_test_file(storage / "skills" / "base" / "SKILL.md", "local base\n")
+        _write_test_file(project / ".local" / "skills" / "my-base" / "conflict.txt", "mine\n")
+        _write_test_file(storage / "skills" / "base" / "conflict.txt", "cloud\n")
+        before = _snapshot_tree(project)
+        proc = _run_sync_tool(storage, project, ["sync", "skills/my-base", "--yes", "--no-backup"])
+        out = proc.stdout + proc.stderr
+        if proc.returncode == 0 or "Конфликт слияния" not in out or "не выбирает сторону сам" not in out \
+                or _snapshot_tree(project) != before:
+            report.fail("REQ-SYNC-018", "tools/sync-assets/run.py", None,
+                        "Конфликт слияния не остановил синхронизацию или выбрал сторону",
+                        "сообщение о конфликте и отсутствие изменений", out.strip()[:200])
+        (storage / "skills" / "base" / "conflict.txt").unlink()
+        (project / ".local" / "skills" / "my-base" / "conflict.txt").unlink()
+
+        # Согласие, копия для отката и слияние (REQ-SYNC-010/017/022).
+        proc = _run_sync_tool(storage, project, ["sync", "skills/my-base", "--yes", "--backup"])
+        out = proc.stdout + proc.stderr
+        if proc.returncode != 0:
+            report.fail("REQ-SYNC-010", "tools/sync-assets/run.py", None,
+                        "Синхронизация с согласием завершилась ошибкой",
+                        "код 0", f"код {proc.returncode}: {out.strip()[:160]}")
+        else:
+            if "Копия для отката сохранена" not in out:
+                report.fail("REQ-SYNC-022", "tools/sync-assets/run.py", None,
+                            "Копия для отката не создана по согласию",
+                            "сообщение о копии для отката", out.strip()[:160])
+            rollback_dirs = list((project / ".cache" / "rollback").rglob("local-only.txt"))
+            if not rollback_dirs:
+                report.fail("REQ-SYNC-022", "tools/sync-assets/run.py", None,
+                            "Предыдущее состояние локальной копии не сохранено",
+                            "копия для отката содержит файлы копии", "файлов нет")
+            local_base = project / ".local" / "skills" / "my-base"
+            if not (local_base / "new.txt").is_file() or not (local_base / "local-only.txt").is_file():
+                report.fail("REQ-SYNC-017", "tools/sync-assets/run.py", None,
+                            "Слияние не перенесло облачный файл или перезаписало локальный",
+                            "новый файл перенесён, локальный сохранён", "содержимое неверно")
+            local_versions = read_text(project / ".local" / "VERSIONS") or ""
+            if "skills/my-base 5-1" not in local_versions:
+                report.fail("REQ-SYNC-010", "tools/sync-assets/run.py", None,
+                            "После синхронизации не записан новый облачный номер при прежнем локальном",
+                            "skills/my-base 5-1", local_versions.strip()[:160])
+            if (project / ".git").exists():
+                report.fail("REQ-SYNC-021", "tools/sync-assets/run.py", None,
+                            "Синхронизация облака в .local не должна создавать отдельную git-ветку",
+                            "ветка не создаётся", "появился .git")
+
+        # Отказ: копия остаётся my-<имя>, локальный номер увеличивается (REQ-SYNC-011).
+        _write_test_file(
+            project / ".local" / "VERSIONS",
+            "skills/my-base 2-1\nskills/personal-skill 2\n",
+        )
+        proc = _run_sync_tool(storage, project, ["sync", "skills/my-base", "--refuse"])
+        out = proc.stdout + proc.stderr
+        local_versions = read_text(project / ".local" / "VERSIONS") or ""
+        if proc.returncode != 0 or "skills/my-base 5-2" not in local_versions \
+                or not (project / ".local" / "skills" / "my-base").is_dir():
+            report.fail("REQ-SYNC-011", "tools/sync-assets/run.py", None,
+                        "Отказ от синхронизации не увеличил локальный номер или изменил имя копии",
+                        "skills/my-base 5-2 и папка my-base", f"код {proc.returncode}: {out.strip()[:160]}; {local_versions.strip()[:120]}")
+
+        # Локальный номер растёт по решению тестировщика (REQ-SYNC-005).
+        proc = _run_sync_tool(storage, project, ["bump", "skills/personal-skill"])
+        bumped = read_text(project / ".local" / "VERSIONS") or ""
+        if proc.returncode != 0 or "skills/personal-skill 3" not in bumped:
+            report.fail("REQ-SYNC-005", "tools/sync-assets/run.py", None,
+                        "Подъём локального номера по решению тестировщика не изменил .local/VERSIONS",
+                        "skills/personal-skill 3",
+                        f"код {proc.returncode}: {bumped.strip()[:160]}")
+
+        # Хеш папки на лету и нигде не хранится (REQ-SYNC-007).
+        before = _snapshot_tree(project)
+        h1 = _run_sync_tool(storage, project, ["hash", "skills/my-base"])
+        h2 = _run_sync_tool(storage, project, ["hash", "skills/my-base"])
+        if h1.returncode != 0 or h1.stdout != h2.stdout or not re.search(r"[0-9a-f]{64}", h1.stdout):
+            report.fail("REQ-SYNC-007", "tools/sync-assets/run.py", None,
+                        "Хеш папки не вычисляется на лету одинаково при повторном вызове",
+                        "одинаковый sha256-хеш", f"{h1.stdout.strip()[:100]} / {h2.stdout.strip()[:100]}")
+        if _snapshot_tree(project) != before:
+            report.fail("REQ-SYNC-007", "tools/sync-assets/run.py", None,
+                        "Вычисление хеша изменило файлы проекта",
+                        "хеш нигде не хранится", "есть изменения")
+        digest = re.search(r"[0-9a-f]{64}", h1.stdout)
+        if digest:
+            for path in iter_files(project):
+                if digest.group(0) in (read_text(path) or ""):
+                    report.fail("REQ-SYNC-007", str(path), None,
+                                "Хеш папки сохранён в файле", "хеш не хранится", "хеш найден")
+                    break
+
+        # Публикация: отдельная git-ветка, копирование в клон, PR/инструкция (REQ-SYNC-019/020).
+        if shutil.which("git"):
+            for repo_root in (storage, desk):
+                _git(["init", "-b", "main"], repo_root)
+                _git(["config", "user.name", "Тест"], repo_root)
+                _git(["config", "user.email", "test@local"], repo_root)
+                _git(["add", "-A"], repo_root)
+                _git(["commit", "-m", "Исходное состояние"], repo_root)
+            proc = _run_sync_tool(
+                storage, project,
+                ["publish", "skills/personal-skill", "--target", "project", "--no-pr"],
+            )
+            out = proc.stdout + proc.stderr
+            if proc.returncode != 0 or "Создана отдельная git-ветка" not in out:
+                report.fail("REQ-SYNC-020", "tools/sync-assets/run.py", None,
+                            "Публикация не создала отдельную git-ветку",
+                            "ветка создана", f"код {proc.returncode}: {out.strip()[:200]}")
+            else:
+                branch = _git(["branch", "--show-current"], desk).stdout.strip()
+                if branch in ("", "main"):
+                    report.fail("REQ-SYNC-020", "tools/sync-assets/run.py", None,
+                                "Публикация не создала отдельную ветку в репозитории desktop",
+                                "новая ветка", branch)
+                if not (desk / "proj" / "skills" / "personal-skill" / "SKILL.md").is_file():
+                    report.fail("REQ-SYNC-019", "tools/sync-assets/run.py", None,
+                                "Публикация не скопировала папку в облако проекта",
+                                "папка скопирована", "папки нет")
+                subjects = _git(["log", "--oneline", "-1"], desk).stdout
+                if "Публикация" not in subjects:
+                    report.fail("REQ-SYNC-019", "tools/sync-assets/run.py", None,
+                                "Публикация не создала коммит в репозитории",
+                                "коммит публикации", subjects.strip()[:120])
+            proc = _run_sync_tool(
+                storage, project,
+                ["publish", "skills/my-base", "--target", "storage", "--no-pr"],
+            )
+            out = proc.stdout + proc.stderr
+            if proc.returncode != 0 or "Создана отдельная git-ветка" not in out:
+                report.fail("REQ-SYNC-019", "tools/sync-assets/run.py", None,
+                            "Публикация в склад не создала ветку/копию",
+                            "ветка и копия", f"код {proc.returncode}: {out.strip()[:200]}")
+            else:
+                branch = _git(["branch", "--show-current"], storage).stdout.strip()
+                if branch in ("", "main"):
+                    report.fail("REQ-SYNC-019", "tools/sync-assets/run.py", None,
+                                "Публикация в склад не создала отдельную ветку",
+                                "новая ветка", branch)
+                if not (storage / "skills" / "base" / "local-only.txt").is_file():
+                    report.fail("REQ-SYNC-019", "tools/sync-assets/run.py", None,
+                                "Публикация не скопировала папку my-<имя> под облачным именем",
+                                "папка скопирована", "файла нет")
+
+
+# --------------------------------------------------------------------------
 # Проверки на PR против базы (REQ-MIGR-039, REQ-VER-008, REQ-VER-009)
 # --------------------------------------------------------------------------
 
@@ -1220,7 +1955,7 @@ def check_base(report: Report, base: str) -> None:
     changed_folders: set[str] = set()
     for status, path_a, path_b in changes:
         for path in (path_a, path_b):
-            m = re.match(r"^(skills|tools|agents|processes)/([^/]+)/", path)
+            m = re.match(r"^(skills|tools|agents|processes|mcp)/([^/]+)/", path)
             if m:
                 changed_folders.add(f"{m.group(1)}/{m.group(2)}")
 
@@ -1237,18 +1972,19 @@ def check_base(report: Report, base: str) -> None:
     for key in sorted(current_folders & set(base_versions)):
         before = int(base_versions[key])
         after_text = current_versions.get(key)
+        check_id = "REQ-VER-013" if key.startswith("mcp/") else "REQ-MIGR-039"
         if after_text is None:
-            report.fail("REQ-MIGR-039", "VERSIONS", None,
+            report.fail(check_id, "VERSIONS", None,
                         f"Пропала запись VERSIONS для {key}", str(before), "записи нет")
             continue
         after = int(after_text)
         if key in changed_folders:
             if after <= before:
-                report.fail("REQ-MIGR-039", "VERSIONS", None,
+                report.fail(check_id, "VERSIONS", None,
                             f"Версия изменённого актива {key} должна вырасти",
                             f"> {before}", str(after))
         elif after != before:
-            report.fail("REQ-MIGR-039", "VERSIONS", None,
+            report.fail(check_id, "VERSIONS", None,
                         f"Версия неизменённого актива {key} не должна меняться",
                         str(before), str(after))
 
@@ -1334,6 +2070,10 @@ def main(argv: list[str] | None = None) -> int:
         check_wave2(report)
         check_qa_adapter(report)
         check_verify_wave2(report)
+        check_wave3_schema(report)
+        check_wave3_install(report)
+        check_wave3_launcher(report)
+        check_wave3_sync(report)
         if args.base:
             check_base(report, args.base)
     except RunnerError as exc:

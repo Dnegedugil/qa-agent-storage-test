@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""Инструмент sync-assets: версии активов и синхронизация облака с .local.
+
+Одно действие за запуск:
+  check [--json]                     сверить облачные версии с .local/VERSIONS
+  hash <вид>/<имя>                   посчитать хеш папки актива на лету
+  sync <вид>/<имя> [--yes] [--refuse] [--backup|--no-backup]
+                                     синхронизировать облачные изменения в .local
+  bump <вид>/<имя>                   поднять локальный номер после локального изменения
+  publish <вид>/<имя> [--target storage|project] [--no-pr]
+                                     скопировать папку в клон репозитория,
+                                     создать отдельную ветку и PR
+
+Правила (REQ-SYNC):
+- облачные версии сверяются с первым числом записей .local/VERSIONS;
+- синхронизация не выполняется молча, только по согласию человека;
+- перенос облачных изменений в .local выполняется слиянием (merge);
+- при конфликте инструмент спрашивает человека и не выбирает сторону сам;
+- перед слиянием спрашивается, нужна ли копия для отката;
+- направление .local -> облако создаёт отдельную git-ветку, обратное — нет;
+- хеш папки считается на лету и нигде не хранится;
+- значения секретов не читаются и не выводятся.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+KINDS = ("skills", "tools", "agents", "processes", "mcp")
+CLOUD_RE = re.compile(r"^(skills|tools|agents|processes|mcp)/([a-z0-9][a-z0-9_-]*) ([1-9]\d*)$")
+LOCAL_RE = re.compile(r"^(skills|tools|agents|processes|mcp)/([a-z0-9][a-z0-9_-]*) ([1-9]\d*(?:-[1-9]\d*)?)$")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+QUESTION_SYNC = "Синхронизировать с облачной версией?"
+QUESTION_BACKUP = "Нужна локальная копия для отката изменений?"
+
+
+class ToolError(RuntimeError):
+    pass
+
+
+def _setup_stdout() -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def _storage_root() -> Path:
+    # <склад>/tools/sync-assets/run.py -> <склад>
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def _project_root() -> Path:
+    root = Path.cwd().resolve()
+    if not (root / "AGENTS.md").is_file() or not (root / "opencode.json").is_file() \
+            or not (root / ".local").is_dir():
+        raise ToolError(
+            "Помощник открыт не из корня папки проекта `desktop/<имя проекта>`. "
+            "Откройте папку проекта и повторите команду."
+        )
+    return root
+
+
+def _storage(project: Path) -> Path:
+    storage = project.parent.parent / "storage"
+    if not storage.is_dir() or not (storage / "AGENTS.md").is_file():
+        raise ToolError("Склад не найден. Обратитесь к владельцам склада (роль `Maintainer`)")
+    return storage
+
+
+def _read_cloud_versions(path: Path) -> tuple[dict[str, tuple[str, str, int]], list[str]]:
+    entries: dict[str, tuple[str, str, int]] = {}
+    errors: list[str] = []
+    if not path.is_file():
+        return entries, [f"Файл не найден: {path}"]
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return entries, [f"Не удалось прочитать {path}: {exc}"]
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if line == "":
+            continue
+        m = CLOUD_RE.match(line)
+        if not m:
+            errors.append(f"{path}:{lineno}: неверный формат записи: {line}")
+            continue
+        kind, name, ver = m.groups()
+        if name.startswith("my-"):
+            errors.append(f"{path}:{lineno}: имя my-* недопустимо в облаке")
+            continue
+        key = f"{kind}/{name}"
+        if key in entries:
+            errors.append(f"{path}:{lineno}: повтор ключа {key}")
+            continue
+        entries[key] = (kind, name, int(ver))
+    return entries, errors
+
+
+def _read_local_versions(path: Path) -> tuple[dict[str, dict[str, object]], list[str]]:
+    entries: dict[str, dict[str, object]] = {}
+    errors: list[str] = []
+    if not path.is_file():
+        return entries, [f"Файл не найден: {path}"]
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return entries, [f"Не удалось прочитать {path}: {exc}"]
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if line == "":
+            continue
+        m = LOCAL_RE.match(line)
+        if not m:
+            errors.append(f"{path}:{lineno}: неверный формат записи: {line}")
+            continue
+        kind, name, ver = m.groups()
+        key = f"{kind}/{name}"
+        if name.startswith("my-"):
+            if "-" not in ver:
+                errors.append(
+                    f"{path}:{lineno}: для my-* нужна пара <облако>-<локально>, получено '{ver}'"
+                )
+                continue
+            cloud_s, local_s = ver.split("-", 1)
+            cloud: int | None = int(cloud_s)
+            local = int(local_s)
+        else:
+            if "-" in ver:
+                errors.append(
+                    f"{path}:{lineno}: форма <облако>-<локально> допустима только для my-*"
+                )
+                continue
+            cloud = None
+            local = int(ver)
+        if key in entries:
+            errors.append(f"{path}:{lineno}: повтор ключа {key}")
+            continue
+        entries[key] = {"kind": kind, "name": name, "cloud": cloud, "local": local, "ver": ver}
+    return entries, errors
+
+
+def _write_local_version(path: Path, key: str, new_value: str) -> None:
+    kind, name = key.split("/", 1)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    replaced = False
+    for idx, line in enumerate(lines):
+        m = LOCAL_RE.match(line)
+        if m and f"{m.group(1)}/{m.group(2)}" == key:
+            lines[idx] = f"{kind}/{name} {new_value}"
+            replaced = True
+            break
+    if not replaced:
+        lines.append(f"{kind}/{name} {new_value}")
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8", newline="\n")
+
+
+def _asset_folders(project: Path, storage: Path) -> dict[tuple[str, str], Path]:
+    """Облачные папки по уровням: project (приоритет) и storage."""
+    folders: dict[tuple[str, str], Path] = {}
+    for kind in KINDS:
+        base = storage / kind
+        if base.is_dir():
+            for child in sorted(base.iterdir(), key=lambda p: p.name):
+                if child.is_dir() and not child.name.startswith("."):
+                    folders[("storage", f"{kind}/{child.name}")] = child
+        base = project / kind
+        if base.is_dir():
+            for child in sorted(base.iterdir(), key=lambda p: p.name):
+                if child.is_dir() and not child.name.startswith("."):
+                    folders[("project", f"{kind}/{child.name}")] = child
+    return folders
+
+
+def _resolve_cloud(
+    project: Path,
+    storage: Path,
+    local_key: str,
+    cloud_storage: dict[str, tuple[str, str, int]],
+    cloud_project: dict[str, tuple[str, str, int]],
+) -> tuple[str, Path, int, str] | None:
+    """Возвращает (уровень, папка, версия, базовое имя) для пары к local my-*."""
+    kind, name = local_key.split("/", 1)
+    if not name.startswith("my-"):
+        return None
+    base = name[3:]
+    base_key = f"{kind}/{base}"
+    # Приоритет облака проекта перед складским (как при поиске активов).
+    if base_key in cloud_project:
+        path = project / kind / base
+        if path.is_dir():
+            return "project", path, cloud_project[base_key][2], base
+    if base_key in cloud_storage:
+        path = storage / kind / base
+        if path.is_dir():
+            return "storage", path, cloud_storage[base_key][2], base
+    return None
+
+
+def folder_hash(folder: Path) -> str:
+    """Хеш содержимого всей папки, считается на лету и нигде не хранится."""
+    digest = hashlib.sha256()
+    if not folder.is_dir():
+        raise ToolError(f"Папка актива не найдена: {folder}")
+    files = sorted(
+        (p for p in folder.rglob("*") if p.is_file()),
+        key=lambda p: p.relative_to(folder).as_posix(),
+    )
+    for path in files:
+        rel = path.relative_to(folder).as_posix().encode("utf-8")
+        digest.update(rel)
+        digest.update(b"\0")
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise ToolError(f"Не удалось прочитать файл актива: {exc}") from exc
+        digest.update(data)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _folders_equal(a: Path, b: Path) -> bool:
+    if not a.is_dir() or not b.is_dir():
+        return False
+    try:
+        return folder_hash(a) == folder_hash(b)
+    except ToolError:
+        return False
+
+
+def _files_map(folder: Path) -> dict[str, Path]:
+    if not folder.is_dir():
+        return {}
+    return {
+        p.relative_to(folder).as_posix(): p
+        for p in sorted(folder.rglob("*"), key=lambda x: x.relative_to(folder).as_posix())
+        if p.is_file()
+    }
+
+
+def _changes_summary(repo: Path, kind: str, base: str, version: int) -> str:
+    """Краткая справка об изменениях: по истории git, если репозиторий доступен."""
+    if (repo / ".git").exists():
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "log", "--format=%s", "-n", "20", "--",
+                 f"{kind}/{base}"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            if proc.returncode == 0:
+                subjects = [s.strip() for s in proc.stdout.splitlines() if s.strip()]
+                if subjects:
+                    return subjects[0]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return f"изменения облачного актива в версии {version}"
+
+
+def _print_missed_changes(
+    project: Path, storage: Path, kind: str, base: str,
+    recorded: int, current: int, level: str,
+) -> None:
+    repo = project if level == "project" else storage
+    print(f"Справка об изменениях за пропущенные версии {recorded + 1}..{current}:")
+    for ver in range(recorded + 1, current + 1):
+        summary = _changes_summary(repo, kind, base, ver)
+        print(f"  - Версия {ver}: {summary}")
+
+
+def _parse_asset_arg(raw: str) -> tuple[str, str]:
+    if "/" not in raw:
+        raise ToolError("Укажите актив в виде <вид>/<имя>, например skills/my-rules.")
+    kind, name = raw.split("/", 1)
+    if kind not in KINDS:
+        raise ToolError(f"Неизвестный вид актива '{kind}'. Допустимы: {', '.join(KINDS)}.")
+    if not NAME_RE.match(name):
+        raise ToolError(
+            f"Недопустимое имя актива '{name}'. Имя записывается строчными латинскими "
+            "буквами, цифрами, '_' и '-'."
+        )
+    return kind, name
+
+
+def _resolve_local_key(local_entries: dict[str, dict[str, object]], kind: str, name: str) -> str | None:
+    key = f"{kind}/{name}"
+    if key in local_entries:
+        return key
+    if not name.startswith("my-"):
+        alt = f"{kind}/my-{name}"
+        if alt in local_entries:
+            return alt
+    return None
+
+
+def cmd_check(project: Path, storage: Path, *, as_json: bool = False) -> int:
+    cloud_storage, errors_storage = _read_cloud_versions(storage / "VERSIONS")
+    cloud_project, errors_project = _read_cloud_versions(project / "VERSIONS")
+    local_entries, errors_local = _read_local_versions(project / ".local" / "VERSIONS")
+    errors = errors_storage + errors_project + errors_local
+
+    updates: list[dict[str, object]] = []
+    local_changes: list[dict[str, object]] = []
+    unmatched: list[str] = []
+
+    for key in sorted(local_entries):
+        entry = local_entries[key]
+        kind = str(entry["kind"])
+        name = str(entry["name"])
+        recorded = entry["cloud"]
+        if recorded is None:
+            continue  # личный объект без облачной пары: сверять нечего
+        resolved = _resolve_cloud(project, storage, key, cloud_storage, cloud_project)
+        if resolved is None:
+            unmatched.append(key)
+            continue
+        level, cloud_folder, current_version, base = resolved
+        local_folder = project / ".local" / kind / name
+        rec_int = int(recorded)  # type: ignore[arg-type]
+        if current_version > rec_int:
+            updates.append({
+                "key": key, "kind": kind, "name": name, "base": base,
+                "level": level, "recorded_cloud": rec_int,
+                "local": int(entry["local"]),  # type: ignore[arg-type]
+                "cloud": current_version, "cloud_folder": str(cloud_folder),
+            })
+        elif current_version == rec_int:
+            if not _folders_equal(local_folder, cloud_folder):
+                local_changes.append({
+                    "key": key, "kind": kind, "name": name, "base": base,
+                    "level": level, "cloud": current_version,
+                })
+        # current_version < recorded: облако старше записанного — покажем предупреждение
+        elif current_version < rec_int:
+            unmatched.append(
+                f"{key}: записанная облачная версия {rec_int} больше текущей облачной {current_version}"
+            )
+
+    if as_json:
+        print(json.dumps({
+            "errors": errors,
+            "updates": updates,
+            "local_changes": local_changes,
+            "warnings": unmatched,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    for err in errors:
+        print(f"Ошибка VERSIONS: {err}")
+    for warn in unmatched:
+        print(f"Внимание: {warn}")
+
+    if not updates and not local_changes and not errors:
+        print("Облачные версии совпадают с .local/VERSIONS. Синхронизация не нужна.")
+        return 0
+
+    for item in updates:
+        print(
+            f"Обновление: {item['key']} — записано {item['recorded_cloud']}-{item['local']}, "
+            f"в облаке {item['cloud']} ({item['level']})."
+        )
+        _print_missed_changes(
+            project, storage, str(item["kind"]), str(item["base"]),
+            int(item["recorded_cloud"]), int(item["cloud"]), str(item["level"]),
+        )
+        print(QUESTION_SYNC)
+
+    for item in local_changes:
+        print(
+            f"Локальные изменения: {item['key']} отличается от облачного актива "
+            f"({item['level']}, версия {item['cloud']})."
+        )
+        print(
+            "Справка об изменениях: локальная копия изменена относительно облака. "
+            f"Предлагаю поднять локальный номер по решению тестировщика "
+            f"(qa sync-assets bump {item['key']}) и опубликовать изменения в облако, "
+            "подняв облачный номер."
+        )
+    return 0
+
+
+def cmd_bump(project: Path, raw: str) -> int:
+    """Поднимает локальный номер записи .local/VERSIONS по решению тестировщика."""
+    kind, name = _parse_asset_arg(raw)
+    local_entries, errors = _read_local_versions(project / ".local" / "VERSIONS")
+    if errors:
+        for err in errors:
+            print(f"Ошибка VERSIONS: {err}")
+        return 1
+    key = _resolve_local_key(local_entries, kind, name)
+    if key is None:
+        raise ToolError(f"Запись {kind}/{name} не найдена в .local/VERSIONS.")
+    entry = local_entries[key]
+    display_name = str(entry["name"])
+    local_num = int(entry["local"]) + 1
+    cloud = entry["cloud"]
+    if cloud is None:
+        new_value = str(local_num)
+    else:
+        new_value = f"{int(cloud)}-{local_num}"
+    _write_local_version(project / ".local" / "VERSIONS", key, new_value)
+    print(f"Локальный номер увеличен: {kind}/{display_name} {new_value}.")
+    return 0
+
+
+def cmd_hash(project: Path, storage: Path, raw: str) -> int:
+    kind, name = _parse_asset_arg(raw)
+    candidates = [
+        project / ".local" / kind / name,
+        project / kind / name,
+        storage / kind / name,
+    ]
+    for folder in candidates:
+        if folder.is_dir():
+            print(f"Хеш {kind}/{name}: {folder_hash(folder)}")
+            return 0
+    raise ToolError(f"Папка актива {kind}/{name} не найдена в .local, проекте или складе.")
+
+
+def _ask_yes_no(question: str) -> bool | None:
+    if not sys.stdin.isatty():
+        print(f"{question} [y/N]")
+        return None
+    try:
+        answer = input(f"{question} [y/N]: ").strip().lower()
+    except EOFError:
+        return None
+    return answer in ("y", "yes", "д", "да")
+
+
+def _update_version_for_sync(project: Path, key: str, cloud: int, local: int) -> None:
+    _write_local_version(project / ".local" / "VERSIONS", key, f"{cloud}-{local}")
+
+
+def cmd_sync(project: Path, storage: Path, raw: str, *,
+             agree: bool, refuse: bool, backup: bool | None) -> int:
+    kind, name = _parse_asset_arg(raw)
+    cloud_storage, errors_storage = _read_cloud_versions(storage / "VERSIONS")
+    cloud_project, errors_project = _read_cloud_versions(project / "VERSIONS")
+    local_entries, errors_local = _read_local_versions(project / ".local" / "VERSIONS")
+    errors = errors_storage + errors_project + errors_local
+    if errors:
+        for err in errors:
+            print(f"Ошибка VERSIONS: {err}")
+        return 1
+    key = _resolve_local_key(local_entries, kind, name)
+    if key is None:
+        raise ToolError(f"Запись {kind}/{name} не найдена в .local/VERSIONS.")
+    entry = local_entries[key]
+    display_name = str(entry["name"])
+    if entry["cloud"] is None:
+        raise ToolError(
+            f"{key} — личный объект без облачной пары; синхронизировать нечего. "
+            "Опубликуйте его через действие «Предложить на склад»."
+        )
+    if not display_name.startswith("my-"):
+        raise ToolError(
+            f"{key} не является копией облачного актива my-<имя>; синхронизация облака не применяется."
+        )
+    resolved = _resolve_cloud(project, storage, key, cloud_storage, cloud_project)
+    if resolved is None:
+        raise ToolError(
+            f"Облачный актив для {key} не найден в VERSIONS склада или проекта. "
+            "Проверьте запись .local/VERSIONS или удалите лишнюю запись."
+        )
+    level, cloud_folder, current_version, base = resolved
+    recorded = int(entry["cloud"])  # type: ignore[arg-type]
+    local_num = int(entry["local"])  # type: ignore[arg-type]
+    if current_version <= recorded:
+        print("Облачных изменений для синхронизации нет.")
+        return 0
+
+    print(
+        f"Обновление: {key} — записано {recorded}-{local_num}, в облаке {current_version} ({level})."
+    )
+    _print_missed_changes(project, storage, kind, base, recorded, current_version, level)
+
+    if agree and refuse:
+        raise ToolError("Нельзя одновременно указать согласие (--yes) и отказ (--refuse).")
+
+    if not agree and not refuse:
+        consent = _ask_yes_no(QUESTION_SYNC)
+        if consent is None:
+            print(
+                "Ответ не получен: синхронизация молча не выполняется. "
+                "Повторите с --yes (согласие) или --refuse (отказ)."
+            )
+            return 0
+        if not consent:
+            refuse = True
+        else:
+            agree = True
+
+    if refuse:
+        new_local = local_num + 1
+        _update_version_for_sync(project, key, current_version, new_local)
+        print(
+            f"Синхронизация отклонена: копия остаётся {key}, "
+            f"локальный номер увеличен до {new_local} ({current_version}-{new_local})."
+        )
+        return 0
+
+    # Согласие получено. Перед слиянием спрашиваем про копию для отката.
+    need_backup = backup
+    if need_backup is None:
+        need_backup = _ask_yes_no(QUESTION_BACKUP)
+        if need_backup is None:
+            print(
+                "Ответ о копии для отката не получен; слияние не выполнено. "
+                "Повторите с --backup или --no-backup."
+            )
+            return 0
+
+    local_folder = project / ".local" / kind / display_name
+    if not local_folder.is_dir():
+        raise ToolError(
+            f"Папка локальной копии не найдена: {local_folder}. "
+            "Восстановите копию или уберите запись из .local/VERSIONS."
+        )
+    if not cloud_folder.is_dir():
+        raise ToolError(f"Папка облачного актива не найдена: {cloud_folder}.")
+
+    cloud_files = _files_map(cloud_folder)
+    local_files = _files_map(local_folder)
+    conflicts = sorted(
+        rel for rel, src in cloud_files.items()
+        if rel in local_files and src.read_bytes() != local_files[rel].read_bytes()
+    )
+    if conflicts:
+        print("Конфликт слияния облачных изменений с локальными файлами:")
+        for rel in conflicts:
+            print(f"  - {rel}")
+        print(
+            "Помощник не выбирает сторону сам. Решите, как объединить эти файлы, "
+            "и повторите синхронизацию. Изменения не применены."
+        )
+        return 1
+
+    backup_path: Path | None = None
+    if need_backup:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        rollback_root = project / ".cache" / "rollback" / kind / display_name
+        backup_path = rollback_root / stamp
+        counter = 1
+        while backup_path.exists():
+            backup_path = rollback_root / f"{stamp}-{counter}"
+            counter += 1
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(local_folder, backup_path)
+        print(f"Копия для отката сохранена: {backup_path}")
+
+    # Слияние: переносим только новые для локальной копии файлы облака;
+    # файлы, изменённые локально, уже отсечены как конфликт; локальные
+    # файлы, которых нет в облаке, остаются на месте.
+    copied = 0
+    for rel, src in cloud_files.items():
+        dst = local_folder / rel
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied += 1
+    _update_version_for_sync(project, key, current_version, local_num)
+    print(
+        f"Синхронизация выполнена: {key} обновлён слиянием (перенесено файлов: {copied}); "
+        f"в .local/VERSIONS записано {current_version}-{local_num}."
+    )
+    return 0
+
+
+def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ToolError(f"Не удалось запустить git: {exc}") from exc
+
+
+def _try_create_pr(repo: Path, branch: str, title: str, body: str) -> bool:
+    """Пытается создать PR/MR локальным клиентом, если он доступен.
+
+    В отсутствие клиента или сети ветка и копия уже готовы; человеку печатается
+    понятная инструкция. Секреты и токены инструмент не запрашивает и не выводит.
+    """
+    if shutil.which("gh"):
+        proc = subprocess.run(
+            ["gh", "pr", "create", "--title", title, "--body", body, "--head", branch],
+            cwd=str(repo), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=120,
+        )
+        if proc.returncode == 0:
+            if proc.stdout.strip():
+                print(proc.stdout.strip())
+            return True
+        print(f"PR не создан автоматически: {proc.stderr.strip()[:200]}")
+    if shutil.which("glab"):
+        proc = subprocess.run(
+            ["glab", "mr", "create", "--title", title, "--description", body,
+             "--source-branch", branch, "--yes"],
+            cwd=str(repo), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=120,
+        )
+        if proc.returncode == 0:
+            if proc.stdout.strip():
+                print(proc.stdout.strip())
+            return True
+        print(f"MR не создан автоматически: {proc.stderr.strip()[:200]}")
+    return False
+
+
+def cmd_publish(project: Path, storage: Path, raw: str, *,
+                target: str | None, no_pr: bool) -> int:
+    kind, name = _parse_asset_arg(raw)
+    source = project / ".local" / kind / name
+    if not source.is_dir():
+        raise ToolError(f"Папка локального актива не найдена: {source}.")
+    base = name[3:] if name.startswith("my-") else name
+    cloud_storage, _ = _read_cloud_versions(storage / "VERSIONS")
+    cloud_project, _ = _read_cloud_versions(project / "VERSIONS")
+    base_key = f"{kind}/{base}"
+
+    if target is None:
+        if base_key in cloud_project:
+            target = "project"
+        elif base_key in cloud_storage:
+            target = "storage"
+        else:
+            target = "storage"
+    if target not in ("storage", "project"):
+        raise ToolError("Цель публикации: storage или project.")
+
+    if target == "storage":
+        repo = storage
+        dest = storage / kind / base
+        dest_rel = f"{kind}/{base}"
+    else:
+        repo = project.parent  # git-репозиторий рабочего стола desktop
+        dest = project / kind / base
+        dest_rel = f"{project.name}/{kind}/{base}"
+
+    if not (repo / ".git").exists():
+        raise ToolError(
+            f"Репозиторий не является git-клоном: {repo}. "
+            "Публикация идёт через отдельную git-ветку и PR."
+        )
+    if (repo / ".git").is_file():
+        # git worktree: .git может быть файлом
+        pass
+
+    current_branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], repo)
+    if current_branch.returncode != 0:
+        raise ToolError(f"Не удалось определить текущую ветку репозитория: {current_branch.stderr.strip()}")
+    branch = f"publish/{kind}-{base}-{time.strftime('%Y%m%d-%H%M%S')}"
+    checkout = _run_git(["checkout", "-b", branch], repo)
+    if checkout.returncode != 0:
+        raise ToolError(f"Не удалось создать git-ветку {branch}: {checkout.stderr.strip()}")
+
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, dest)
+
+    add = _run_git(["add", "--", dest_rel], repo)
+    if add.returncode != 0:
+        raise ToolError(f"Не удалось добавить папку в git: {add.stderr.strip()}")
+    commit = _run_git(
+        ["-c", "user.name=Агент QA", "-c", "user.email=qa@local", "commit", "-m",
+         f"Публикация {kind}/{base} из .local"],
+        repo,
+    )
+    if commit.returncode != 0:
+        raise ToolError(f"Не удалось создать коммит публикации: {commit.stderr.strip()}")
+
+    title = f"Публикация {kind}/{base}"
+    body = (
+        f"Папка {kind}/{base} скопирована из .local в {target}. "
+        "Облачный номер в VERSIONS поднимает принимающий PR."
+    )
+    print(f"Папка скопирована: {source} -> {dest}")
+    print(f"Создана отдельная git-ветка: {branch}")
+    if no_pr:
+        print(f"PR не создавался (--no-pr). Создайте PR/MR для ветки {branch} в {repo}.")
+        return 0
+    if _try_create_pr(repo, branch, title, body):
+        print("PR создан.")
+    else:
+        print(
+            f"Ветка и копия готовы. Автоматический клиент PR недоступен: "
+            f"создайте PR/MR для ветки {branch} в репозитории {repo} вручную."
+        )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    _setup_stdout()
+    parser = argparse.ArgumentParser(
+        description="Версии активов и синхронизация облака с .local (sync-assets).",
+    )
+    sub = parser.add_subparsers(dest="command")
+    p_check = sub.add_parser("check", help="сверить облачные версии с .local/VERSIONS")
+    p_check.add_argument("--json", action="store_true", dest="as_json")
+    p_hash = sub.add_parser("hash", help="посчитать хеш папки актива на лету")
+    p_hash.add_argument("asset")
+    p_sync = sub.add_parser("sync", help="синхронизировать облачные изменения в .local")
+    p_sync.add_argument("asset")
+    p_sync.add_argument("--yes", action="store_true", help="согласие на синхронизацию")
+    p_sync.add_argument("--refuse", action="store_true", help="отказ от синхронизации")
+    p_sync.add_argument("--backup", dest="backup", action="store_true", default=None,
+                        help="сохранить копию для отката")
+    p_sync.add_argument("--no-backup", dest="backup", action="store_false",
+                        help="не сохранять копию для отката")
+    p_bump = sub.add_parser("bump", help="поднять локальный номер записи после локального изменения")
+    p_bump.add_argument("asset")
+    p_pub = sub.add_parser("publish", help="скопировать папку в клон репозитория и создать PR")
+    p_pub.add_argument("asset")
+    p_pub.add_argument("--target", choices=["storage", "project"], default=None)
+    p_pub.add_argument("--no-pr", action="store_true", help="только ветка и копия, без PR")
+
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    try:
+        project = _project_root()
+        storage = _storage(project)
+        command = args.command or "check"
+        if command == "check":
+            return cmd_check(project, storage, as_json=getattr(args, "as_json", False))
+        if command == "hash":
+            return cmd_hash(project, storage, args.asset)
+        if command == "sync":
+            return cmd_sync(
+                project, storage, args.asset,
+                agree=args.yes, refuse=args.refuse, backup=args.backup,
+            )
+        if command == "bump":
+            return cmd_bump(project, args.asset)
+        if command == "publish":
+            return cmd_publish(project, storage, args.asset,
+                               target=args.target, no_pr=args.no_pr)
+        return 2
+    except ToolError as exc:
+        print(f"sync-assets: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        print(f"sync-assets: внутренняя ошибка: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

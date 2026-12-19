@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """Установщик склада storage и проверка состояния рабочего стола (verify).
 
-Действия:
-  python install.py                 интерактивная установка (три вопроса)
-  python install.py --yes [...]     установка без вопросов
-  python install.py --verify [DIR]  проверка состояния рабочего стола (verify)
+Действия установщика (на русском языке):
+  Установить            интерактивная установка первого проекта (три вопроса)
+  Новый проект          создание нового проекта desktop/<имя проекта> на готовом складе
+  Предложить на склад   публикация локального актива через git-ветку и PR
+  Проверить             проверка состояния рабочего стола (verify)
+
+Примеры:
+  python install.py --action "Установить" --yes [...]
+  python install.py --action "Новый проект" --project demo --testops 1 --path ./desktop --yes
+  python install.py --action "Проверить" [DIR]
+  python install.py --verify [DIR]  то же, что «Проверить»
   python install.py --copy-keys FROM KEYS TO
                                     перенос указанных ключей между локальными столами
                                     (значения ключей не выводятся)
@@ -20,6 +27,7 @@ import codecs
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -28,10 +36,11 @@ SKLAD_ROOT = Path(__file__).resolve().parent
 KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 VERSIONS_LINE_RE = re.compile(
-    r"^(skills|tools|agents|processes)/([a-z0-9][a-z0-9_-]*) ([1-9]\d*)$"
+    r"^(skills|tools|agents|processes|mcp)/([a-z0-9][a-z0-9_-]*) ([1-9]\d*)$"
 )
 LOCAL_VERSION_RE = re.compile(r"^[1-9]\d*(-[1-9]\d*)?$")
-ACTIVE_KINDS = ("skills", "tools", "agents", "processes")
+ACTIVE_KINDS = ("skills", "tools", "agents", "processes", "mcp")
+ACTIVE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 DESK_GITIGNORE = """# Личные файлы проектов рабочего стола desktop: в историю не попадают.
 .local/
@@ -51,8 +60,9 @@ PROJECT_AGENTS_MD = """# AGENTS.md — проект «{project}»
 
 - Ключи, пароли и токены — только в `.env` этой папки; в чат, команды, файлы и логи не выводятся.
 - Адреса, доступы и заметки — в `docs/`; пишется место получения доступа, а не сам доступ.
-- Личные активы — в `.local/` (`skills`, `tools`, `agents`, `processes`).
-- Проектные активы (`skills/`, `tools/`, `agents/`, `processes/`) меняются только через PR.
+- Личные активы — в `.local/` (`skills`, `tools`, `agents`, `processes`, `mcp`).
+- Проектные активы (`skills/`, `tools/`, `agents/`, `processes/`, `mcp/`) меняются только через PR.
+- MCP-описания — `mcp/<имя>/mcp.json` (поля `name`, `url`, `tokenEnv`; значения секретов — только в `.env`); `opencode.json` — точка подключения, блок `mcp` формируется из описаний трёх уровней.
 - `AGENTS.md` проекта можно отправить через PR на согласование.
 - Общие правила склада важнее правил проекта.
 """
@@ -159,8 +169,77 @@ def _rel_path(target: Path, start: Path) -> str:
     return rel.replace(os.sep, "/")
 
 
+def _mcp_package_dirs(base: Path) -> list[Path]:
+    if not base.is_dir():
+        return []
+    return [
+        p for p in sorted(base.iterdir(), key=lambda item: item.name)
+        if p.is_dir() and not p.name.startswith(".") and p.name != "__pycache__"
+    ]
+
+
+def _read_mcp_descriptions(base: Path) -> tuple[dict[str, dict[str, str]], list[str]]:
+    """Читает MCP-описания mcp/<имя>/mcp.json; сообщения не содержат значений."""
+    result: dict[str, dict[str, str]] = {}
+    errors: list[str] = []
+    if not base.is_dir():
+        return result, errors
+    required = {"name", "url", "tokenEnv"}
+    for folder in _mcp_package_dirs(base):
+        manifest = folder / "mcp.json"
+        if not manifest.is_file():
+            errors.append(f"{folder.name}: нет файла mcp.json")
+            continue
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"{folder.name}: не удалось прочитать mcp.json: {exc}")
+            continue
+        except json.JSONDecodeError as exc:
+            errors.append(f"{folder.name}: mcp.json не разбирается как JSON (строка {exc.lineno})")
+            continue
+        if not isinstance(data, dict):
+            errors.append(f"{folder.name}: mcp.json должен быть JSON-объектом")
+            continue
+        extra = set(data) - required
+        missing = required - set(data)
+        if extra:
+            errors.append(f"{folder.name}: лишние поля: {', '.join(sorted(extra))}")
+        if missing:
+            errors.append(f"{folder.name}: нет обязательных полей: {', '.join(sorted(missing))}")
+        if extra or missing:
+            continue
+        if data.get("name") != folder.name:
+            errors.append(f"{folder.name}: поле name не совпадает с именем папки")
+            continue
+        url = data.get("url")
+        if not isinstance(url, str) or not url.strip():
+            errors.append(f"{folder.name}: поле url должно быть непустым адресом")
+            continue
+        if "://" in url and "@" in url.split("://", 1)[1].split("/", 1)[0]:
+            errors.append(f"{folder.name}: учётные данные в адресе не допускаются")
+            continue
+        token_env = data.get("tokenEnv")
+        if not isinstance(token_env, str) or not KEY_RE.match(token_env):
+            errors.append(f"{folder.name}: поле tokenEnv должно быть именем переменной токена")
+            continue
+        result[folder.name] = {"url": url, "tokenEnv": token_env}
+    return result, errors
+
+
+def _build_mcp_block(project_dir: Path) -> dict[str, dict[str, str]]:
+    """Блок mcp в opencode.json: описания трёх уровней, приоритет .local -> проект -> склад."""
+    block: dict[str, dict[str, str]] = {}
+    for base in (SKLAD_ROOT / "mcp", project_dir / "mcp", project_dir / ".local" / "mcp"):
+        descriptions, _ = _read_mcp_descriptions(base)
+        block.update(descriptions)
+    return {name: block[name] for name in sorted(block)}
+
+
 def _build_opencode_json(project_dir: Path) -> str:
-    rel = _rel_path(SKLAD_ROOT, project_dir)
+    # Пути задаются относительно папки проекта desktop/<имя проекта>;
+    # склад storage лежит рядом с рабочим столом desktop, поэтому ../../storage.
+    rel = "../../storage"
     data = {
         "runtime": {"variant": "builtin"},
         "instructions": [f"{rel}/AGENTS.md"],
@@ -179,9 +258,28 @@ def _build_opencode_json(project_dir: Path) -> str:
             "project": "processes",
             "sklad": f"{rel}/processes",
         },
-        "mcp": {},
+        "mcp": _build_mcp_block(project_dir),
     }
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def _refresh_opencode_mcp(project_dir: Path) -> None:
+    """Создаёт opencode.json или обновляет только блок mcp из MCP-описаний трёх уровней."""
+    opencode_path = project_dir / "opencode.json"
+    if not opencode_path.is_file():
+        opencode_path.parent.mkdir(parents=True, exist_ok=True)
+        opencode_path.write_text(_build_opencode_json(project_dir), encoding="utf-8", newline="\n")
+        return
+    try:
+        data = _load_jsonc(opencode_path)
+    except Exception:  # noqa: BLE001
+        return
+    if not isinstance(data, dict):
+        return
+    data["mcp"] = _build_mcp_block(project_dir)
+    opencode_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
 
 
 def _validate_project_name(name: str) -> str | None:
@@ -206,8 +304,11 @@ def _ask(prompt: str, default: str) -> str:
 def _make_executable() -> None:
     if os.name == "nt":
         return
-    for rel in ("bin/qa", "tools/qa.py", "install.py"):
-        path = SKLAD_ROOT / rel
+    targets = [SKLAD_ROOT / "bin/qa", SKLAD_ROOT / "tools/qa.py", SKLAD_ROOT / "install.py"]
+    tools_dir = SKLAD_ROOT / "tools"
+    if tools_dir.is_dir():
+        targets.extend(sorted(tools_dir.glob("*/run.py")))
+    for path in targets:
         try:
             if path.is_file():
                 mode = path.stat().st_mode
@@ -230,23 +331,32 @@ def _looks_like_project(path: Path) -> bool:
     )
 
 
-def install(project: str, testops: str, desk_dir: Path) -> int:
-    error = _validate_project_name(project)
-    if error:
-        print(f"Ошибка: {error} Укажите другое имя проекта.")
-        return 1
+def _occupied(project_dir: Path, *, new_project: bool) -> bool:
+    """Проверяет занятость папки проекта (REQ-PROJ-013).
 
-    desk_dir = desk_dir.expanduser().resolve()
-    project_dir = desk_dir / project
+    Для «Новый проект» занятой считается любая существующая папка проекта:
+    в неё ничего не дописывается. Для «Установить» повторный запуск в папку
+    уже созданного проекта безопасен и приводит систему в рабочее состояние.
+    """
+    if not project_dir.exists():
+        return False
+    if new_project:
+        return True
+    if not project_dir.is_dir():
+        return True
+    if any(project_dir.iterdir()) and not _looks_like_project(project_dir):
+        return True
+    return False
 
-    if project_dir.exists():
-        if not project_dir.is_dir():
-            print(f"Папка занята: {project_dir}. Выберите другое имя проекта.")
-            return 1
-        if any(project_dir.iterdir()) and not _looks_like_project(project_dir):
-            print(f"Папка занята: {project_dir}. Выберите другое имя проекта.")
-            return 1
 
+def _print_occupied(project_dir: Path) -> None:
+    print(
+        f"Папка занята: {project_dir}. В занятую папку ничего не дописывается. "
+        "Укажите другое имя проекта."
+    )
+
+
+def _create_project_structure(project: str, testops: str, desk_dir: Path, project_dir: Path) -> None:
     # Рабочий стол desktop: корень, папки проектов и .gitignore.
     desk_dir.mkdir(parents=True, exist_ok=True)
     _write_if_missing(desk_dir / ".gitignore", DESK_GITIGNORE)
@@ -258,6 +368,7 @@ def install(project: str, testops: str, desk_dir: Path) -> int:
         "tools",
         "agents",
         "processes",
+        "mcp",
         "docs",
         "docs/notes",
         ".cache",
@@ -266,17 +377,38 @@ def install(project: str, testops: str, desk_dir: Path) -> int:
         ".local/tools",
         ".local/agents",
         ".local/processes",
+        ".local/mcp",
     ):
         (project_dir / rel).mkdir(parents=True, exist_ok=True)
 
     _write_if_missing(project_dir / "AGENTS.md", PROJECT_AGENTS_MD.format(project=project, testops=testops))
-    _write_if_missing(project_dir / "opencode.json", _build_opencode_json(project_dir))
+    _refresh_opencode_mcp(project_dir)
     _write_if_missing(project_dir / "VERSIONS", "")
     _write_if_missing(project_dir / ".env", _read_env_example())
     _write_if_missing(project_dir / "docs" / "project.md", PROJECT_MD.format(project=project, testops=testops))
     _write_if_missing(project_dir / ".local" / "VERSIONS", "")
 
     _make_executable()
+
+
+def install(project: str, testops: str, desk_dir: Path, *, mode: str = "install") -> int:
+    """Действие «Установить» (mode='install') или «Новый проект» (mode='new')."""
+    error = _validate_project_name(project)
+    if error:
+        print(f"Ошибка: {error} Укажите другое имя проекта.")
+        return 1
+
+    desk_dir = desk_dir.expanduser().resolve()
+    project_dir = desk_dir / project
+    new_project = mode == "new"
+
+    if _occupied(project_dir, new_project=new_project):
+        _print_occupied(project_dir)
+        return 1
+
+    if new_project:
+        print("Готово. Создаю структуру проекта")
+    _create_project_structure(project, testops, desk_dir, project_dir)
 
     print(f"Проект: {project}")
     print(f"Рабочий стол: {desk_dir}")
@@ -298,25 +430,38 @@ def _read_versions_file(path: Path, *, local: bool) -> tuple[dict[str, str] | No
     except (OSError, UnicodeDecodeError) as exc:
         return None, [f"Не удалось прочитать {path}: {exc}"]
     for lineno, raw in enumerate(text.splitlines(), start=1):
-        line = raw.strip()
-        if line == "":
+        if raw == "":
             continue
         if local:
-            m = re.match(r"^(skills|tools|agents|processes)/([a-z0-9][a-z0-9_-]*) (\S+)$", line)
+            m = re.match(r"^(skills|tools|agents|processes|mcp)/([a-z0-9][a-z0-9_-]*) (\S+)$", raw)
             if not m:
-                errors.append(f"{path}:{lineno}: неверный формат записи: {line}")
+                errors.append(f"{path}:{lineno}: неверный формат записи: {raw}")
                 continue
             kind, name, ver = m.groups()
             if not LOCAL_VERSION_RE.match(ver):
                 errors.append(f"{path}:{lineno}: неверный формат версии '{ver}' (ожидается N или N-M)")
                 continue
+            if name.startswith("my-"):
+                if "-" not in ver:
+                    errors.append(
+                        f"{path}:{lineno}: для my-* нужна пара <облако>-<локально>, получено '{ver}'"
+                    )
+                    continue
+            elif "-" in ver:
+                errors.append(
+                    f"{path}:{lineno}: форма <облако>-<локально> допустима только для my-*"
+                )
+                continue
             key = f"{kind}/{name}"
         else:
-            m = VERSIONS_LINE_RE.match(line)
+            m = VERSIONS_LINE_RE.match(raw)
             if not m:
-                errors.append(f"{path}:{lineno}: неверный формат записи: {line}")
+                errors.append(f"{path}:{lineno}: неверный формат записи: {raw}")
                 continue
             kind, name, ver = m.groups()
+            if name.startswith("my-"):
+                errors.append(f"{path}:{lineno}: имя my-* недопустимо в облаке")
+                continue
             key = f"{kind}/{name}"
         if key in entries:
             errors.append(f"{path}:{lineno}: повтор ключа {key}")
@@ -386,6 +531,9 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
         )
         return 1
 
+    check(True, f"Место запуска: корень папки проекта {project_dir}",
+          "Место запуска не является корнем папки проекта")
+
     # Склад рядом со столом: storage на одном уровне с рабочим столом desktop.
     if sklad_dir is not None:
         sklad = Path(sklad_dir).resolve()
@@ -413,16 +561,32 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
         "tools",
         "agents",
         "processes",
+        "mcp",
         ".local",
         ".local/skills",
         ".local/tools",
         ".local/agents",
         ".local/processes",
+        ".local/mcp",
     )
     for rel in required_files:
         check((project_dir / rel).is_file(), f"Файл {rel}", f"Нет обязательного файла {rel}")
     for rel in required_dirs:
         check((project_dir / rel).is_dir(), f"Папка {rel}", f"Нет обязательной папки {rel}")
+
+    # Доступы: чтение склада и запись в папку проекта/личные активы.
+    access_ok = os.access(project_dir, os.R_OK | os.W_OK) and os.access(
+        project_dir / ".local", os.R_OK | os.W_OK
+    )
+    if sklad_ok:
+        access_ok = access_ok and os.access(sklad, os.R_OK)
+    if os.name != "nt":
+        for rel in ("bin/qa", "tools/qa.py", "install.py"):
+            path = sklad / rel
+            if path.is_file() and not os.access(path, os.X_OK):
+                access_ok = False
+    check(access_ok, "Доступы: запись в папку проекта и чтение склада",
+          "Доступы: нет прав на запись в папку проекта, чтение склада или запуск файлов")
 
     # Рабочий стол: .gitignore у корня desktop исключает .local и .env.
     desk_root = project_dir.parent
@@ -447,6 +611,7 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
         check(False, "", f"VERSIONS .local: {err}")
     if local_versions is not None and not local_errors:
         check(True, "VERSIONS .local: формат верный", "")
+    sklad_versions: dict[str, str] | None = None
     if sklad_ok:
         sklad_versions, sklad_errors = _read_versions_file(sklad / "VERSIONS", local=False)
         for err in sklad_errors:
@@ -454,12 +619,12 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
         if sklad_versions is not None and not sklad_errors:
             check(True, "VERSIONS склада: формат верный", "")
 
-    # Записи VERSIONS про agents/processes и наличие папок на трёх уровнях.
-    for kind in ("agents", "processes"):
+    # Записи VERSIONS про agents/processes/mcp и наличие папок на трёх уровнях.
+    for kind in ("agents", "processes", "mcp"):
         for label, base, entries in (
             ("проект", project_dir / kind, proj_versions or {}),
             (".local", project_dir / ".local" / kind, local_versions or {}),
-            ("склад", sklad / kind if sklad_ok else None, None),
+            ("склад", sklad / kind if sklad_ok else None, sklad_versions or {}),
         ):
             if base is None:
                 continue
@@ -467,9 +632,41 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
             if entries is not None:
                 for child in sorted(base.iterdir()) if base.is_dir() else []:
                     if child.is_dir() and not child.name.startswith("."):
+                        name_ok = bool(ACTIVE_NAME_RE.match(child.name)) and len(child.name) <= 40
+                        if label in ("проект", "склад") and child.name.startswith("my-"):
+                            name_ok = False
+                        check(name_ok, f"Имя пакета {kind}/{child.name} на уровне {label} верно",
+                              f"Неверное имя пакета {kind}/{child.name} на уровне {label} "
+                              "(форма ^[a-z0-9][a-z0-9_-]*$, длина 1-40, без my- в облаке)")
                         key = f"{kind}/{child.name}"
                         check(key in entries, f"Версия {key} найдена в VERSIONS ({label})",
                               f"Нет записи {key} в VERSIONS уровня {label}")
+                for key in sorted(entries):
+                    if not key.startswith(kind + "/"):
+                        continue
+                    folder = base / key.split("/", 1)[1]
+                    check(folder.is_dir(), f"Запись {key} соответствует папке ({label})",
+                          f"Запись {key} в VERSIONS уровня {label} не соответствует папке")
+
+    # MCP-описания трёх уровней: формат mcp.json (REQ-WS-030, REQ-VERIFY-010).
+    mcp_descriptions: dict[str, dict[str, dict[str, str]]] = {}
+    for label, base in (
+        ("проект", project_dir / "mcp"),
+        (".local", project_dir / ".local" / "mcp"),
+        ("склад", sklad / "mcp" if sklad_ok else None),
+    ):
+        if base is None:
+            continue
+        descriptions, mcp_errors = _read_mcp_descriptions(base)
+        for err in mcp_errors:
+            check(False, "", f"MCP-описание ({label}): {err}")
+        if not mcp_errors:
+            check(True, f"MCP-описания уровня {label}: формат верный", "")
+        mcp_descriptions[label] = descriptions
+    expected_mcp: dict[str, dict[str, str]] = {}
+    for label in ("склад", "проект", ".local"):
+        expected_mcp.update(mcp_descriptions.get(label, {}))
+    expected_mcp = {name: expected_mcp[name] for name in sorted(expected_mcp)}
 
     # .env: только ключи «задан / не задан», значения не выводятся.
     try:
@@ -492,22 +689,21 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
         except Exception as exc:  # noqa: BLE001
             check(False, "", f"opencode.json не разбирается как JSON: {exc}")
         else:
-            sklad_rel = _rel_path(sklad, project_dir)
             expected_blocks = {
                 "skills": {
                     "local": ".local/skills",
                     "project": "skills",
-                    "sklad": f"{sklad_rel}/skills",
+                    "sklad": "../../storage/skills",
                 },
                 "agents": {
                     "local": ".local/agents",
                     "project": "agents",
-                    "sklad": f"{sklad_rel}/agents",
+                    "sklad": "../../storage/agents",
                 },
                 "processes": {
                     "local": ".local/processes",
                     "project": "processes",
-                    "sklad": f"{sklad_rel}/processes",
+                    "sklad": "../../storage/processes",
                 },
             }
             for block, expected in expected_blocks.items():
@@ -516,7 +712,7 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
                 check(good, f"opencode.json: блок {block} с точными путями local/project/sklad",
                       f"opencode.json: блок {block} должен содержать точные пути {expected}")
             if isinstance(data, dict):
-                expected_instruction = f"{sklad_rel}/AGENTS.md"
+                expected_instruction = "../../storage/AGENTS.md"
                 instructions = data.get("instructions")
                 normalized = [str(item).replace("\\", "/") for item in instructions] if isinstance(instructions, list) else []
                 check(
@@ -525,12 +721,15 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
                     f"opencode.json: добавьте {expected_instruction} в instructions — иначе правила склада не загрузятся автоматически",
                 )
             if isinstance(data, dict):
-                mcp = data.get("mcp", {})
-                if isinstance(mcp, dict):
-                    for name, cfg in mcp.items():
-                        only_refs = isinstance(cfg, dict) and set(cfg.keys()) <= {"url", "tokenEnv"}
-                        check(only_refs, f"opencode.json: MCP '{name}' без значений секретов",
-                              f"opencode.json: MCP '{name}' должен содержать только url и имя переменной токена")
+                mcp = data.get("mcp")
+                mcp_ok = isinstance(mcp, dict) and mcp == expected_mcp
+                check(
+                    mcp_ok,
+                    "opencode.json: блок mcp соответствует MCP-описаниям трёх уровней "
+                    "(.local -> проект -> склад)",
+                    "opencode.json: блок mcp должен соответствовать MCP-описаниям трёх уровней "
+                    "(.local -> проект -> склад) и содержать только имя, адрес и имя переменной токена",
+                )
 
     # Ссылка «инструмент -> памятка» на трёх уровнях (REQ-TOOL-012).
     def _asset_dirs(base: Path) -> list[Path]:
@@ -621,39 +820,125 @@ def copy_keys(src_dir: Path, keys: list[str], dst_dir: Path) -> int:
 # CLI
 # --------------------------------------------------------------------------
 
+ACTIONS = ("Установить", "Новый проект", "Предложить на склад", "Проверить")
+ACTION_ALIASES = {
+    "install": "Установить",
+    "new-project": "Новый проект",
+    "new_project": "Новый проект",
+    "publish": "Предложить на склад",
+    "verify": "Проверить",
+}
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Установщик storage и проверка состояния рабочего стола (verify).",
+        description=(
+            "Установщик storage и проверка состояния рабочего стола (verify). "
+            "Действия: " + ", ".join(ACTIONS) + "."
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
+            "Действия установщика: Установить, Новый проект, Предложить на склад, Проверить.\n\n"
             "Примеры:\n"
-            "  python install.py\n"
-            "  python install.py --project demo --testops 123 --path ./desktop --yes\n"
+            "  python install.py --action \"Установить\"\n"
+            "  python install.py --action \"Новый проект\" --project demo --testops 123 --path ./desktop --yes\n"
+            "  python install.py --action \"Проверить\"\n"
             "  python install.py --verify\n"
+            "  python install.py --action \"Предложить на склад\" --asset skills/my-rules --target storage\n"
             "  python install.py --copy-keys FROM_ПРОЕКТ KEYS TO_ПРОЕКТ\n"
         ),
     )
+    parser.add_argument("--action", help="действие установщика: " + ", ".join(ACTIONS))
     parser.add_argument("--project", help="название проекта")
     parser.add_argument("--testops", help="номер проекта в TestOps")
     parser.add_argument("--path", help="папка рабочего стола desktop")
     parser.add_argument("--yes", action="store_true", help="не задавать вопросов, использовать значения по умолчанию")
     parser.add_argument("--verify", nargs="?", const="", metavar="PROJECT_DIR",
-                        help="проверка состояния (по умолчанию текущая папка)")
+                        help="проверка состояния (то же, что действие «Проверить»; по умолчанию текущая папка)")
     parser.add_argument("--sklad", metavar="SKLAD_DIR", help="путь к складу для --verify")
+    parser.add_argument("--asset", help="актив для «Предложить на склад»: <вид>/<имя>")
+    parser.add_argument("--target", choices=["storage", "project"], help="цель публикации для «Предложить на склад»")
+    parser.add_argument("--no-pr", action="store_true", help="при публикации не создавать PR автоматически")
     parser.add_argument("--copy-keys", nargs=3, metavar=("FROM", "KEYS", "TO"), dest="copy_keys",
                         help="перенести указанные ключи (через запятую) из .env одного стола в другой")
     return parser
 
 
+def _resolve_action(args: argparse.Namespace) -> str | None:
+    if args.action:
+        if args.action in ACTIONS:
+            return args.action
+        if args.action in ACTION_ALIASES:
+            return ACTION_ALIASES[args.action]
+        print("Ошибка: неизвестное действие '" + args.action + "'. Допустимы: " + ", ".join(ACTIONS) + ".")
+        return None
+    if args.verify is not None:
+        return "Проверить"
+    return "Установить"
+
+
+def _prompt_install_args(args: argparse.Namespace, action: str) -> tuple[str, str, str] | None:
+    default_project = args.project or Path.cwd().name or "project"
+    default_testops = args.testops or "0"
+    default_path = args.path or str(SKLAD_ROOT.parent / "desktop")
+
+    if action == "Установить":
+        print(f"Скачиваю склад… Папка склада: {SKLAD_ROOT}")
+    elif action == "Новый проект":
+        print("Склад уже есть.")
+
+    if args.yes:
+        return default_project, default_testops, default_path
+
+    while True:
+        project = args.project or _ask("Название проекта", default_project)
+        testops = args.testops or _ask("Номер проекта в TestOps", default_testops)
+        path = args.path or _ask("Папка рабочего стола desktop", default_path)
+        error = _validate_project_name(project)
+        if error:
+            print(f"Ошибка: {error} Укажите другое имя проекта.")
+            if args.project:
+                return None
+            args.project = None
+            continue
+        desk_dir = Path(path).expanduser().resolve()
+        if _occupied(desk_dir / project, new_project=(action == "Новый проект")):
+            _print_occupied(desk_dir / project)
+            if args.project:
+                return None
+            args.project = None
+            continue
+        return project, testops, path
+
+
+def _publish_action(args: argparse.Namespace) -> int:
+    if not args.asset:
+        print("Ошибка: укажите актив для публикации: --asset <вид>/<имя>. Например, skills/my-rules.")
+        return 2
+    tool = SKLAD_ROOT / "tools" / "sync-assets" / "run.py"
+    if not tool.is_file():
+        print(f"Ошибка: инструмент публикации не найден ({tool}). Обратитесь к владельцам склада.")
+        return 2
+    cmd = [sys.executable, str(tool), "publish", args.asset]
+    if args.target:
+        cmd.extend(["--target", args.target])
+    if args.no_pr:
+        cmd.append("--no-pr")
+    try:
+        proc = subprocess.run(cmd, cwd=str(Path.cwd()))
+    except OSError as exc:
+        print(f"Ошибка: не удалось запустить публикацию: {exc}")
+        return 2
+    return proc.returncode
+
+
 def main(argv: list[str] | None = None) -> int:
     _setup_stdout()
     parser = _build_parser()
-    args = parser.parse_args(argv)
-
-    if args.verify is not None:
-        target = Path(args.verify) if args.verify else Path.cwd()
-        sklad = Path(args.sklad) if args.sklad else None
-        return verify(target, sklad)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
 
     if args.copy_keys:
         src, keys_raw, dst = args.copy_keys
@@ -663,20 +948,31 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return copy_keys(Path(src), keys, Path(dst))
 
-    default_project = Path.cwd().name or "project"
-    default_testops = "0"
-    default_path = str(SKLAD_ROOT.parent / "desktop")
+    action = _resolve_action(args)
+    if action is None:
+        return 2
 
-    if args.yes:
-        project = args.project or default_project
-        testops = args.testops or default_testops
-        path = args.path or default_path
-    else:
-        project = args.project or _ask("Название проекта", default_project)
-        testops = args.testops or _ask("Номер проекта в TestOps", default_testops)
-        path = args.path or _ask("Папка рабочего стола desktop", default_path)
+    if action == "Проверить":
+        if args.verify:
+            target = Path(args.verify)
+        elif args.action and args.verify is None and args.project:
+            target = Path(args.project)
+        elif args.action:
+            target = Path.cwd()
+        else:
+            target = Path.cwd()
+        sklad = Path(args.sklad) if args.sklad else None
+        return verify(target, sklad)
 
-    return install(project, testops, Path(path))
+    if action == "Предложить на склад":
+        return _publish_action(args)
+
+    prompted = _prompt_install_args(args, action)
+    if prompted is None:
+        return 1
+    project, testops, path = prompted
+    mode = "new" if action == "Новый проект" else "install"
+    return install(project, testops, Path(path), mode=mode)
 
 
 if __name__ == "__main__":

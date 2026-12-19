@@ -1,0 +1,5 @@
+{
+  "name": "testops",
+  "url": "https://testops.example.com/mcp",
+  "tokenEnv": "TESTOPS_TOKEN"
+}
