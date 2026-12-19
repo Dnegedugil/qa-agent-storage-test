@@ -1318,15 +1318,20 @@ def check_wave3_install(report: Report) -> None:
             if phrase not in out:
                 report.fail("REQ-INST-010", "install.py", None,
                             "Установщик не вывел обязательное сообщение", phrase, "не найдено")
-        # Вопрос о номере проекта в TestOps не задаётся (REQ-INST-025).
-        if "--testops" in help_proc.stdout or "Номер проекта в TestOps" in (read_text(install_src) or ""):
-            report.fail("REQ-INST-025", "install.py", None,
+        # Вопросы о номере проекта в TestOps и папке рабочего стола не задаются (REQ-INST-026).
+        src_text = read_text(install_src) or ""
+        if "--testops" in help_proc.stdout or "Номер проекта в TestOps" in src_text:
+            report.fail("REQ-INST-026", "install.py", None,
                         "Установщик всё ещё запрашивает номер проекта в TestOps",
-                        "два вопроса: название проекта и папка рабочего стола", "найден вопрос TestOps")
+                        "один вопрос: название проекта", "найден вопрос TestOps")
+        if '_ask("Папка рабочего стола' in src_text:
+            report.fail("REQ-INST-026", "install.py", None,
+                        "Установщик всё ещё спрашивает папку рабочего стола",
+                        "один вопрос: название проекта", "найден вопрос о папке рабочего стола")
         p1 = desk / "p1"
         for relpath in ("AGENTS.md", "docs/project.md"):
             if "TestOps" in (read_text(p1 / relpath) or ""):
-                report.fail("REQ-INST-025", f"desktop/p1/{relpath}", None,
+                report.fail("REQ-INST-026", f"desktop/p1/{relpath}", None,
                             "Шаблон проекта содержит номер проекта в TestOps",
                             "номер в TestOps не запрашивается", "найдено поле TestOps")
         for relpath in ("skills", "tools", "agents", "processes", "mcp",
@@ -1443,7 +1448,7 @@ def check_wave3_install(report: Report) -> None:
                         "Повторный запуск установки перезаписал пользовательский файл",
                         "файл сохранён", "файл изменён")
 
-        # Действие «Новый проект» (REQ-PROJ-001, 002, 009, 014, 016).
+        # Действие «Новый проект» (REQ-PROJ-001, 002, 009, 014, 017).
         before_p1 = _snapshot_tree(p1)
         proc = _run_installer(
             install_py,
@@ -1453,23 +1458,23 @@ def check_wave3_install(report: Report) -> None:
         )
         out = proc.stdout + proc.stderr
         if proc.returncode != 0:
-            report.fail("REQ-PROJ-016", "install.py", None,
+            report.fail("REQ-PROJ-017", "install.py", None,
                         "Действие «Новый проект» завершилось ошибкой",
                         "код 0", f"код {proc.returncode}: {out.strip()[:200]}")
         else:
             for phrase in ("Склад уже есть", "Готово"):
                 if phrase not in out:
-                    report.fail("REQ-PROJ-016", "install.py", None,
+                    report.fail("REQ-PROJ-017", "install.py", None,
                                 "Действие «Новый проект» не вывело обязательное сообщение",
                                 phrase, "не найдено")
             if "Номер проекта в TestOps" in out:
-                report.fail("REQ-PROJ-016", "install.py", None,
+                report.fail("REQ-PROJ-017", "install.py", None,
                             "Действие «Новый проект» запрашивает номер проекта в TestOps",
-                            "два новых вопроса: проект и папка", "найден вопрос TestOps")
+                            "один новый вопрос: проект", "найден вопрос TestOps")
             p2 = desk / "p2"
             for relpath in ("AGENTS.md", "docs/project.md"):
                 if "TestOps" in (read_text(p2 / relpath) or ""):
-                    report.fail("REQ-PROJ-016", f"desktop/p2/{relpath}", None,
+                    report.fail("REQ-PROJ-017", f"desktop/p2/{relpath}", None,
                                 "Шаблон нового проекта содержит номер проекта в TestOps",
                                 "номер в TestOps не запрашивается", "найдено поле TestOps")
             for relpath in (".local", ".local/VERSIONS", ".env", "VERSIONS", "opencode.json"):

@@ -2,7 +2,7 @@
 """Установщик склада storage и проверка состояния рабочего стола (verify).
 
 Действия установщика (на русском языке):
-  Установить            интерактивная установка первого проекта (два вопроса)
+  Установить            интерактивная установка первого проекта (один вопрос)
   Новый проект          создание нового проекта desktop/<имя проекта> на готовом складе
   Предложить на склад   публикация локального актива через git-ветку и PR
   Проверить             проверка состояния рабочего стола (verify)
@@ -848,7 +848,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--action", help="действие установщика: " + ", ".join(ACTIONS))
     parser.add_argument("--project", help="название проекта")
-    parser.add_argument("--path", help="папка рабочего стола desktop")
+    parser.add_argument("--path", help="папка рабочего стола desktop (по умолчанию рядом со складом)")
     parser.add_argument("--yes", action="store_true", help="не задавать вопросов, использовать значения по умолчанию")
     parser.add_argument("--verify", nargs="?", const="", metavar="PROJECT_DIR",
                         help="проверка состояния (то же, что действие «Проверить»; по умолчанию текущая папка)")
@@ -888,7 +888,6 @@ def _prompt_install_args(args: argparse.Namespace, action: str) -> tuple[str, st
 
     while True:
         project = args.project or _ask("Название проекта", default_project)
-        path = args.path or _ask("Папка рабочего стола desktop", default_path)
         error = _validate_project_name(project)
         if error:
             print(f"Ошибка: {error} Укажите другое имя проекта.")
@@ -896,14 +895,14 @@ def _prompt_install_args(args: argparse.Namespace, action: str) -> tuple[str, st
                 return None
             args.project = None
             continue
-        desk_dir = Path(path).expanduser().resolve()
+        desk_dir = Path(default_path).expanduser().resolve()
         if _occupied(desk_dir / project, new_project=(action == "Новый проект")):
             _print_occupied(desk_dir / project)
             if args.project:
                 return None
             args.project = None
             continue
-        return project, path
+        return project, default_path
 
 
 def _publish_action(args: argparse.Namespace) -> int:
