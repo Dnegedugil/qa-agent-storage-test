@@ -1,0 +1,43 @@
+// Образец настроек рабочего стола (копируется в opencode.json папки проекта).
+// Формат JSONC: комментарии // допустимы.
+// Значения секретов здесь не хранятся никогда — только имена переменных из .env.
+{
+  // Вариант рантайма: "builtin" (встроенный, локальный запуск) или "external" (внешний через MCP).
+  "runtime": {
+    "variant": "builtin"
+  },
+
+  // Автоматическая загрузка правил в OpenCode:
+  // AGENTS.md текущего проекта OpenCode читает сам из папки запуска проекта;
+  // общий AGENTS.md склада лежит вне дерева проекта, поэтому подключается явно
+  // (путь к складу — относительно папки проекта desktop/<имя проекта>).
+  "instructions": ["../../storage/AGENTS.md"],
+
+  // Подключение активов трёх уровней раздельными полями.
+  // Порядок поиска: local -> project -> sklad. Путь к складу — относительно папки проекта.
+  "skills": {
+    "local": ".local/skills",
+    "project": "skills",
+    "sklad": "../../storage/skills"
+  },
+  "agents": {
+    "local": ".local/agents",
+    "project": "agents",
+    "sklad": "../../storage/agents"
+  },
+  "processes": {
+    "local": ".local/processes",
+    "project": "processes",
+    "sklad": "../../storage/processes"
+  },
+
+  // Обязательный пример-каркас MCP-описания:
+  // только имя (ключ), адрес и имя переменной токена. Значение токена — в .env.
+  // Это образец, а не общий каталог MCP-серверов: реальные описания — в opencode.json проекта.
+  "mcp": {
+    "testops": {
+      "url": "https://testops.example.com/mcp",
+      "tokenEnv": "TESTOPS_TOKEN"
+    }
+  }
+}

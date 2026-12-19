@@ -1,0 +1,11 @@
+#!/bin/sh
+# Launcher for qa on macOS and Linux. ASCII only.
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 "$SCRIPT_DIR/../tools/qa.py" "$@"
+elif command -v python >/dev/null 2>&1; then
+  exec python "$SCRIPT_DIR/../tools/qa.py" "$@"
+else
+  echo "Python not found. Install Python or ask the runtime owner." >&2
+  exit 2
+fi

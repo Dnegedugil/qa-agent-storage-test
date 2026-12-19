@@ -1,0 +1,4 @@
+# Владельцы склада storage для GitLab.
+# Дубль раздела «Владельцы и куда обращаться» из README.md.
+# Замените группу @storage-maintainers на реальные GitLab-логины владельцев склада.
+* @storage-maintainers

@@ -1,0 +1,5 @@
+# Защита переводов строк при переносе между Windows, macOS и Linux.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+bin/qa text eol=lf
