@@ -632,28 +632,36 @@ def _try_create_pr(repo: Path, branch: str, title: str, body: str) -> str | None
     Секреты и токены инструмент не запрашивает и не выводит.
     """
     if shutil.which("gh"):
-        proc = subprocess.run(
-            ["gh", "pr", "create", "--title", title, "--body", body, "--head", branch],
-            cwd=str(repo), capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=120,
-        )
-        if proc.returncode == 0:
-            if proc.stdout.strip():
-                print(proc.stdout.strip())
-            return _extract_url(proc.stdout) or _remote_link(repo, branch)
-        print(f"PR не создан автоматически: {proc.stderr.strip()[:200]}")
+        try:
+            proc = subprocess.run(
+                ["gh", "pr", "create", "--title", title, "--body", body, "--head", branch],
+                cwd=str(repo), capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"PR не создан автоматически: {exc}")
+        else:
+            if proc.returncode == 0:
+                if proc.stdout.strip():
+                    print(proc.stdout.strip())
+                return _extract_url(proc.stdout) or _remote_link(repo, branch)
+            print(f"PR не создан автоматически: {proc.stderr.strip()[:200]}")
     if shutil.which("glab"):
-        proc = subprocess.run(
-            ["glab", "mr", "create", "--title", title, "--description", body,
-             "--source-branch", branch, "--yes"],
-            cwd=str(repo), capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=120,
-        )
-        if proc.returncode == 0:
-            if proc.stdout.strip():
-                print(proc.stdout.strip())
-            return _extract_url(proc.stdout) or _remote_link(repo, branch)
-        print(f"MR не создан автоматически: {proc.stderr.strip()[:200]}")
+        try:
+            proc = subprocess.run(
+                ["glab", "mr", "create", "--title", title, "--description", body,
+                 "--source-branch", branch, "--yes"],
+                cwd=str(repo), capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"MR не создан автоматически: {exc}")
+        else:
+            if proc.returncode == 0:
+                if proc.stdout.strip():
+                    print(proc.stdout.strip())
+                return _extract_url(proc.stdout) or _remote_link(repo, branch)
+            print(f"MR не создан автоматически: {proc.stderr.strip()[:200]}")
     return None
 
 

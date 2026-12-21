@@ -511,20 +511,21 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
     project_dir = Path(project_dir).resolve()
     ok = True
 
-    def check(condition: bool, ok_message: str, fail_message: str) -> bool:
+    def check(condition: bool, ok_message: str, fail_message: str,
+              check_id: str = "REQ-VERIFY-003", path: str = ".") -> bool:
         nonlocal ok
         if condition:
             print(f"OK   {ok_message}")
         else:
             ok = False
-            print(f"FAIL {fail_message}")
+            print(f"FAIL {check_id} {path}:1 — {fail_message}")
         return condition
 
     print(f"Проверка состояния: {project_dir}")
 
     if not project_dir.is_dir() or not _looks_like_project(project_dir):
         print(
-            "FAIL Помощник открыт не из корня папки проекта `desktop/<имя проекта>`. "
+            "FAIL REQ-VERIFY-003 .:1 — Помощник открыт не из корня папки проекта `desktop/<имя проекта>`. "
             f"Откройте папку `{project_dir}` и запустите помощника снова."
         )
         return 1
@@ -568,9 +569,11 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
         ".local/mcp",
     )
     for rel in required_files:
-        check((project_dir / rel).is_file(), f"Файл {rel}", f"Нет обязательного файла {rel}")
+        check((project_dir / rel).is_file(), f"Файл {rel}",
+              f"Нет обязательного файла {rel}", "REQ-VERIFY-003", rel)
     for rel in required_dirs:
-        check((project_dir / rel).is_dir(), f"Папка {rel}", f"Нет обязательной папки {rel}")
+        check((project_dir / rel).is_dir(), f"Папка {rel}",
+              f"Нет обязательной папки {rel}", "REQ-VERIFY-003", rel)
 
     # Доступы: чтение склада и запись в папку проекта/личные активы.
     access_ok = os.access(project_dir, os.R_OK | os.W_OK) and os.access(
@@ -584,7 +587,8 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
             if path.is_file() and not os.access(path, os.X_OK):
                 access_ok = False
     check(access_ok, "Доступы: запись в папку проекта и чтение склада",
-          "Доступы: нет прав на запись в папку проекта, чтение склада или запуск файлов")
+          "Доступы: нет прав на запись в папку проекта, чтение склада или запуск файлов",
+          "REQ-VERIFY-006", ".")
 
     # Рабочий стол: .gitignore у корня desktop исключает .local и .env.
     desk_root = project_dir.parent
@@ -626,7 +630,9 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
         ):
             if base is None:
                 continue
-            check(base.is_dir(), f"Папка {kind}/ на уровне {label}", f"Нет папки {label}/{kind}")
+            check_id = "REQ-VERIFY-010" if kind == "mcp" else "REQ-VERIFY-009"
+            check(base.is_dir(), f"Папка {kind}/ на уровне {label}", f"Нет папки {label}/{kind}",
+                  check_id, kind)
             if entries is not None:
                 for child in sorted(base.iterdir()) if base.is_dir() else []:
                     if child.is_dir() and not child.name.startswith("."):
@@ -635,16 +641,19 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
                             name_ok = False
                         check(name_ok, f"Имя пакета {kind}/{child.name} на уровне {label} верно",
                               f"Неверное имя пакета {kind}/{child.name} на уровне {label} "
-                              "(форма ^[a-z0-9][a-z0-9_-]*$, длина 1-40, без my- в облаке)")
+                              "(форма ^[a-z0-9][a-z0-9_-]*$, длина 1-40, без my- в облаке)",
+                              check_id, f"{kind}/{child.name}")
                         key = f"{kind}/{child.name}"
                         check(key in entries, f"Версия {key} найдена в VERSIONS ({label})",
-                              f"Нет записи {key} в VERSIONS уровня {label}")
+                              f"Нет записи {key} в VERSIONS уровня {label}",
+                              check_id, f"{kind}/{child.name}")
                 for key in sorted(entries):
                     if not key.startswith(kind + "/"):
                         continue
                     folder = base / key.split("/", 1)[1]
                     check(folder.is_dir(), f"Запись {key} соответствует папке ({label})",
-                          f"Запись {key} в VERSIONS уровня {label} не соответствует папке")
+                          f"Запись {key} в VERSIONS уровня {label} не соответствует папке",
+                          check_id, key)
 
     # MCP-описания трёх уровней: формат mcp.json (REQ-WS-030, REQ-VERIFY-010).
     mcp_descriptions: dict[str, dict[str, dict[str, str]]] = {}
@@ -657,9 +666,9 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
             continue
         descriptions, mcp_errors = _read_mcp_descriptions(base)
         for err in mcp_errors:
-            check(False, "", f"MCP-описание ({label}): {err}")
+            check(False, "", f"MCP-описание ({label}): {err}", "REQ-VERIFY-010", f"mcp ({label})")
         if not mcp_errors:
-            check(True, f"MCP-описания уровня {label}: формат верный", "")
+            check(True, f"MCP-описания уровня {label}: формат верный", "", "REQ-VERIFY-010", "mcp")
         mcp_descriptions[label] = descriptions
     expected_mcp: dict[str, dict[str, str]] = {}
     for label in ("склад", "проект", ".local"):
@@ -670,9 +679,9 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
     try:
         env_entries = read_env(project_dir / ".env")
     except EnvError as exc:
-        check(False, "", f".env: {exc}")
+        check(False, "", f".env: {exc}", "REQ-VERIFY-004", ".env")
     else:
-        check(True, "Файл .env: формат верный", "")
+        check(True, "Файл .env: формат верный", "", "REQ-VERIFY-004", ".env")
         if not env_entries:
             print("INFO Ключей в .env нет.")
         for key in sorted(env_entries):
@@ -760,7 +769,8 @@ def verify(project_dir: Path, sklad_dir: Path | None = None) -> int:
             pattern = re.compile(r"\bqa\s+" + re.escape(action) + r"\b")
             has_skill = any(pattern.search(text) for text in skill_texts)
             check(has_skill, f"Инструмент {label}/tools/{action} имеет ссылающуюся памятку",
-                  f"У инструмента {label}/tools/{action} нет ссылающейся памятки (qa {action})")
+                  f"У инструмента {label}/tools/{action} нет ссылающейся памятки (qa {action})",
+                  "REQ-TOOL-012", f"{label}/tools/{action}")
 
     print("Проверка рантайма и зависимостей не выполняется.")
     if ok:

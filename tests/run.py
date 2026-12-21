@@ -2181,6 +2181,42 @@ def check_wave4(report: Report) -> None:
             report.fail("REQ-MIGR-043", "tools/sync-assets/run.py", None,
                         "Вопрос о публикации оставшихся изменений задан до решения по PR",
                         "вопрос только после принятого PR", "задан при публикации")
+        if "https://gitlab.example.com/team/storage/-/merge_requests/new" not in out:
+            report.fail("REQ-MIGR-046", "tools/sync-assets/run.py", None,
+                        "Ссылка «отправлено, статус смотреть здесь» не ведёт на merge request репозитория",
+                        "ссылка GitLab merge_requests", out.strip()[-240:])
+
+        # 1a. Изменение начинается в .local; прямое изменение облачной копии не публикуется
+        #     (REQ-MIGR-010/030).
+        storage, desk, project = _make_wave4_fixture(tmp, "starts_local")
+        cloud_only = storage / "skills" / "cloud-only"
+        _write_test_file(cloud_only / "SKILL.md", "cloud only\n")
+        proc = _run_sync_tool(
+            storage, project,
+            ["publish", "skills/cloud-only", "--target", "storage", "--no-pr"],
+        )
+        out = proc.stdout + proc.stderr
+        if proc.returncode == 0 or "Изменение начинается в .local" not in out:
+            report.fail("REQ-MIGR-030", "tools/sync-assets/run.py", None,
+                        "Публикация не потребовала исходную папку в .local",
+                        "отказ с указанием начать в .local", f"код {proc.returncode}: {out.strip()[:180]}")
+        if not cloud_only.is_dir() or (cloud_only / "SKILL.md").read_text(encoding="utf-8") != "cloud only\n":
+            report.fail("REQ-MIGR-010", "tools/sync-assets/run.py", None,
+                        "Обращение к облачной копии без .local изменило облако напрямую",
+                        "облако не изменено", "облако изменено")
+        _write_test_file(project / ".local" / "skills" / "mod-skill" / "SKILL.md", "mod v1\n")
+        proc = _run_sync_tool(
+            storage, project,
+            ["publish", "skills/mod-skill", "--target", "storage", "--no-pr"],
+        )
+        out = proc.stdout + proc.stderr
+        mod_branch = _git(["branch", "--show-current"], storage).stdout.strip()
+        if proc.returncode != 0 \
+                or not (storage / "skills" / "mod-skill" / "SKILL.md").is_file() \
+                or mod_branch in ("", "main") or "Создана отдельная git-ветка" not in out:
+            report.fail("REQ-MIGR-030", "tools/sync-assets/run.py", None,
+                        "Изменение из .local не скопировано в цель или не оформлено PR",
+                        "копия в складе, ветка и PR", f"код {proc.returncode}; ветка {mod_branch}; {out.strip()[:160]}")
 
         # Запрет переноса AGENTS.md, .env, .cache, docs, .local (REQ-MIGR-029).
         for bad in ("AGENTS.md", ".env", ".cache/file", "docs/project.md", ".local/skills/x"):
@@ -2210,7 +2246,8 @@ def check_wave4(report: Report) -> None:
             report.fail("REQ-MIGR-024", "tools/sync-assets/run.py", None,
                         "Имя актива не в нижнем регистре принято", "отказ", "код 0")
 
-        # 2. PR отклонён: копия в цели удалена, локальная осталась (REQ-MIGR-031/037).
+        # 2. PR отклонён: копия в цели удалена, локальная осталась (REQ-MIGR-031/037/016).
+        results_016: dict[str, bool] = {}
         for kind, local_name, content_name in (
             ("skills", "reject-skill", "SKILL.md"),
             ("tools", "reject-tool", "run.py"),
@@ -2218,6 +2255,7 @@ def check_wave4(report: Report) -> None:
             ("processes", "reject-process", "flow.md"),
             ("mcp", "reject-mcp", "mcp.json"),
         ):
+            kind_ok = True
             folder = project / ".local" / kind / local_name
             if kind == "mcp":
                 _write_test_file(folder / content_name, json.dumps(
@@ -2234,16 +2272,25 @@ def check_wave4(report: Report) -> None:
                 report.fail("REQ-MIGR-037", "tools/sync-assets/run.py", None,
                             f"Актив вида {kind} не опубликован по общим правилам",
                             "код 0", f"код {proc.returncode}: {out.strip()[:160]}")
-                continue
-            proc = _run_sync_tool(
-                storage, project,
-                ["resolve", f"{kind}/{local_name}", "--rejected"],
-            )
-            if proc.returncode != 0 or (storage / kind / local_name).exists() or not folder.is_dir():
-                report.fail("REQ-MIGR-031", "tools/sync-assets/run.py", None,
-                            f"Отклонение PR для {kind} не удалило копию в цели или удалило локальную",
-                            "копия в цели удалена, локальная осталась",
-                            f"код {proc.returncode}; цель: {(storage / kind / local_name).exists()}; local: {folder.is_dir()}")
+                kind_ok = False
+            else:
+                proc = _run_sync_tool(
+                    storage, project,
+                    ["resolve", f"{kind}/{local_name}", "--rejected"],
+                )
+                if proc.returncode != 0 or (storage / kind / local_name).exists() or not folder.is_dir():
+                    report.fail("REQ-MIGR-031", "tools/sync-assets/run.py", None,
+                                f"Отклонение PR для {kind} не удалило копию в цели или удалило локальную",
+                                "копия в цели удалена, локальная осталась",
+                                f"код {proc.returncode}; цель: {(storage / kind / local_name).exists()}; local: {folder.is_dir()}")
+                    kind_ok = False
+            if kind in ("skills", "tools"):
+                results_016[kind] = kind_ok
+        if set(results_016) != {"skills", "tools"} or not all(results_016.values()):
+            report.fail("REQ-MIGR-016", "tools/sync-assets/run.py", None,
+                        "Правила доработки памяток и инструментов различаются",
+                        "одинаковые правила публикации и отклонения PR",
+                        str(results_016))
 
         # 3. Имя уже занято в облаке — изменение существующего объекта (REQ-MIGR-036).
         proc = _run_sync_tool(
@@ -2415,6 +2462,20 @@ def check_wave4(report: Report) -> None:
                         f"Не удалось подготовить копию склада для проверки гейта: {exc}",
                         "копия создана", "ошибка")
         else:
+            # Вспомогательные активы для сценариев удаления и переименования в гейте.
+            _write_test_file(
+                gate_storage / "skills" / "gate-delete" / "SKILL.md",
+                "---\nname: gate-delete\ndescription: тест удаления\n---\n\n# gate-delete\n",
+            )
+            _write_test_file(
+                gate_storage / "skills" / "gate-rename" / "SKILL.md",
+                "---\nname: gate-rename\ndescription: тест переименования\n---\n\n# gate-rename\n",
+            )
+            _write_test_file(
+                gate_storage / "VERSIONS",
+                (read_text(gate_storage / "VERSIONS") or "")
+                + "skills/gate-delete 1\nskills/gate-rename 1\n",
+            )
             _git(["init", "-b", "main"], gate_storage)
             _git(["config", "user.name", "Тест"], gate_storage)
             _git(["config", "user.email", "test@local"], gate_storage)
@@ -2458,6 +2519,10 @@ def check_wave4(report: Report) -> None:
                     report.fail("REQ-MIGR-042", "tests/run.py", None,
                                 "JSON отчёта не содержит обязательные поля провала",
                                 str(sorted(required_fields)), str(sorted(failures[0].keys())))
+                if failures and not isinstance(failures[0].get("line"), int):
+                    report.fail("REQ-MIGR-042", "tests/run.py", None,
+                                "Поле line в JSON для файлового провала должно быть целым числом",
+                                "целое число (1)", str(failures[0].get("line")))
             tproc = _run_gate_runner(gate_storage, ["--base", "main"])
             tout = tproc.stdout + tproc.stderr
             if tproc.returncode != 1 or "FAIL REQ-MIGR-039 VERSIONS" not in tout or " — " not in tout:
@@ -2521,6 +2586,168 @@ def check_wave4(report: Report) -> None:
                             "Гейт не отклонил изменение файлов склада без роста VERSION",
                             "провал REQ-MIGR-039 о VERSION", vproc.stdout.strip()[:180])
 
+            # Пустой diff — провал (REQ-MIGR-038).
+            _git(["checkout", "-B", "case-empty", "main"], gate_storage)
+            eproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                epayload = json.loads(eproc.stdout)
+            except Exception:  # noqa: BLE001
+                epayload = None
+            if eproc.returncode != 1 or not isinstance(epayload, dict) or not any(
+                f.get("id") == "REQ-MIGR-038" and "Пустой diff" in str(f.get("reason", ""))
+                for f in epayload.get("failures", []) if isinstance(f, dict)
+            ):
+                report.fail("REQ-MIGR-038", "tests/run.py", None,
+                            "Гейт не отклонил пустой diff",
+                            "провал REQ-MIGR-038 «Пустой diff»", eproc.stdout.strip()[:180])
+
+            # VERSION меньше или равен базе — провал (REQ-VER-008, REQ-MIGR-039).
+            _git(["checkout", "-B", "case-lower-version", "main"], gate_storage)
+            _write_test_file(skill_path, (read_text(skill_path) or "") + "\nДополнение.\n")
+            _write_test_file(gate_storage / "VERSIONS",
+                             (read_text(gate_storage / "VERSIONS") or "").replace(
+                                 "skills/getting-started 3", "skills/getting-started 4", 1))
+            _write_test_file(gate_storage / "VERSION", "0.0.1\n")
+            commit_pr("case-lower-version")
+            lproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                lpayload = json.loads(lproc.stdout)
+            except Exception:  # noqa: BLE001
+                lpayload = None
+            if lproc.returncode != 1 or not isinstance(lpayload, dict) or not any(
+                f.get("id") == "REQ-VER-008" and "строго больше" in str(f.get("reason", ""))
+                for f in lpayload.get("failures", []) if isinstance(f, dict)
+            ):
+                report.fail("REQ-MIGR-039", "tests/run.py", None,
+                            "Гейт не отклонил VERSION не больше версии из merge-base",
+                            "провал роста VERSION", lproc.stdout.strip()[:180])
+
+            # Новый актив с 1 — зелёный PR (REQ-MIGR-039).
+            _git(["checkout", "-B", "case-new", "main"], gate_storage)
+            _write_test_file(
+                gate_storage / "skills" / "wave4-new" / "SKILL.md",
+                "---\nname: wave4-new\ndescription: новый актив\n---\n\n# wave4-new\n",
+            )
+            _write_test_file(gate_storage / "VERSIONS",
+                             (read_text(gate_storage / "VERSIONS") or "")
+                             + "skills/wave4-new 1\n")
+            _write_test_file(gate_storage / "VERSION", "9.9.9\n")
+            commit_pr("case-new")
+            nproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                npayload = json.loads(nproc.stdout)
+            except Exception:  # noqa: BLE001
+                npayload = None
+            if nproc.returncode != 0 or not isinstance(npayload, dict) or npayload.get("ok") is not True:
+                report.fail("REQ-MIGR-039", "tests/run.py", None,
+                            "Новый актив с номером 1 не прошёл гейт",
+                            "код 0 и ok=true", f"код {nproc.returncode}; {nproc.stdout[:180]}")
+
+            # Новый актив с номером не 1 — провал (REQ-MIGR-039).
+            _git(["checkout", "-B", "case-new-bad", "main"], gate_storage)
+            _write_test_file(
+                gate_storage / "skills" / "wave4-new" / "SKILL.md",
+                "---\nname: wave4-new\ndescription: новый актив\n---\n\n# wave4-new\n",
+            )
+            _write_test_file(gate_storage / "VERSIONS",
+                             (read_text(gate_storage / "VERSIONS") or "")
+                             + "skills/wave4-new 2\n")
+            _write_test_file(gate_storage / "VERSION", "9.9.9\n")
+            commit_pr("case-new-bad")
+            nbproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                nbpayload = json.loads(nbproc.stdout)
+            except Exception:  # noqa: BLE001
+                nbpayload = None
+            if nbproc.returncode != 1 or not isinstance(nbpayload, dict) or not any(
+                f.get("id") == "REQ-MIGR-039" and "должен иметь версию 1" in str(f.get("reason", ""))
+                for f in nbpayload.get("failures", []) if isinstance(f, dict)
+            ):
+                report.fail("REQ-MIGR-039", "tests/run.py", None,
+                            "Гейт не отклонил новый актив с номером не 1",
+                            "провал REQ-MIGR-039 о номере 1", nbproc.stdout.strip()[:180])
+
+            # Удалённый актив — запись удалена из VERSIONS, гейт зелёный (REQ-MIGR-039).
+            _git(["checkout", "-B", "case-delete", "main"], gate_storage)
+            shutil.rmtree(gate_storage / "skills" / "gate-delete")
+            _write_test_file(gate_storage / "VERSIONS",
+                             (read_text(gate_storage / "VERSIONS") or "").replace(
+                                 "skills/gate-delete 1\n", "", 1))
+            _write_test_file(gate_storage / "VERSION", "9.9.9\n")
+            commit_pr("case-delete")
+            dproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                dpayload = json.loads(dproc.stdout)
+            except Exception:  # noqa: BLE001
+                dpayload = None
+            if dproc.returncode != 0 or not isinstance(dpayload, dict) or dpayload.get("ok") is not True:
+                report.fail("REQ-MIGR-039", "tests/run.py", None,
+                            "Удаление актива с удалением записи VERSIONS не прошло гейт",
+                            "код 0 и ok=true", f"код {dproc.returncode}; {dproc.stdout[:180]}")
+
+            # Удалённый актив, но запись осталась — провал (REQ-MIGR-039).
+            _git(["checkout", "-B", "case-delete-bad", "main"], gate_storage)
+            shutil.rmtree(gate_storage / "skills" / "gate-delete")
+            _write_test_file(gate_storage / "VERSION", "9.9.9\n")
+            commit_pr("case-delete-bad")
+            dbbproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                dbbpayload = json.loads(dbbproc.stdout)
+            except Exception:  # noqa: BLE001
+                dbbpayload = None
+            if dbbproc.returncode != 1 or not isinstance(dbbpayload, dict) or not any(
+                f.get("id") == "REQ-MIGR-039" and "должен быть удалён из VERSIONS" in str(f.get("reason", ""))
+                for f in dbbpayload.get("failures", []) if isinstance(f, dict)
+            ):
+                report.fail("REQ-MIGR-039", "tests/run.py", None,
+                            "Гейт не отклонил удалённый актив с оставшейся записью VERSIONS",
+                            "провал REQ-MIGR-039 об удалении записи", dbbproc.stdout.strip()[:180])
+
+            # Переименование актива: старая запись удалена, новая с 1 — гейт зелёный (REQ-MIGR-039).
+            _git(["checkout", "-B", "case-rename", "main"], gate_storage)
+            shutil.move(str(gate_storage / "skills" / "gate-rename"),
+                        str(gate_storage / "skills" / "gate-renamed"))
+            _write_test_file(
+                gate_storage / "skills" / "gate-renamed" / "SKILL.md",
+                "---\nname: gate-renamed\ndescription: тест переименования\n---\n\n# gate-renamed\n",
+            )
+            _write_test_file(gate_storage / "VERSIONS",
+                             (read_text(gate_storage / "VERSIONS") or "").replace(
+                                 "skills/gate-rename 1\n", "skills/gate-renamed 1\n", 1))
+            _write_test_file(gate_storage / "VERSION", "9.9.9\n")
+            commit_pr("case-rename")
+            rproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                rpayload = json.loads(rproc.stdout)
+            except Exception:  # noqa: BLE001
+                rpayload = None
+            if rproc.returncode != 0 or not isinstance(rpayload, dict) or rpayload.get("ok") is not True:
+                report.fail("REQ-MIGR-039", "tests/run.py", None,
+                            "Переименование актива с удалением старой записи и новой с 1 не прошло гейт",
+                            "код 0 и ok=true", f"код {rproc.returncode}; {rproc.stdout[:180]}")
+
+            # Подъём номера неизменённого актива — провал (REQ-MIGR-039).
+            _git(["checkout", "-B", "case-unchanged-bump", "main"], gate_storage)
+            _write_test_file(skill_path, (read_text(skill_path) or "") + "\nДополнение.\n")
+            _write_test_file(gate_storage / "VERSIONS",
+                             (read_text(gate_storage / "VERSIONS") or "")
+                             .replace("skills/getting-started 3", "skills/getting-started 4", 1)
+                             .replace("skills/env-check 1", "skills/env-check 2", 1))
+            _write_test_file(gate_storage / "VERSION", "9.9.9\n")
+            commit_pr("case-unchanged-bump")
+            ubproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                ubpayload = json.loads(ubproc.stdout)
+            except Exception:  # noqa: BLE001
+                ubpayload = None
+            if ubproc.returncode != 1 or not isinstance(ubpayload, dict) or not any(
+                f.get("id") == "REQ-MIGR-039" and "неизменённого актива" in str(f.get("reason", ""))
+                for f in ubpayload.get("failures", []) if isinstance(f, dict)
+            ):
+                report.fail("REQ-MIGR-039", "tests/run.py", None,
+                            "Гейт не отклонил подъём номера неизменённого актива",
+                            "провал REQ-MIGR-039 о неизменённом активе", ubproc.stdout.strip()[:180])
+
             # Корректный PR: изменён актив +1, VERSION вырос — гейт зелёный (REQ-MIGR-038).
             _git(["checkout", "-B", "case-valid", "main"], gate_storage)
             _write_test_file(skill_path, (read_text(skill_path) or "") + "\nДополнение.\n")
@@ -2574,7 +2801,7 @@ def render_json(report: Report, base: str | None) -> str:
         return {
             "id": f.id,
             "path": f.path,
-            "line": f.line,
+            "line": f.line if f.line is not None else 1,
             "reason": f.reason,
             "expected": f.expected,
             "got": f.got,
