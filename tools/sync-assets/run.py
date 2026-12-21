@@ -10,6 +10,11 @@
   publish <вид>/<имя> [--target storage|project] [--no-pr]
                                      скопировать папку в клон репозитория,
                                      создать отдельную ветку и PR
+  offer [--asset <вид>/<имя>] --why "<зачем>" [--target storage|project] [--no-pr]
+                                     сценарий для человека: выбор из списка →
+                                     «зачем» → результат проверок → ссылка
+  resolve <вид>/<имя> --rejected|--accepted [--version N] [--yes|--no]
+                                     последствия решения по PR (REQ-MIGR)
 
 Правила (REQ-SYNC):
 - облачные версии сверяются с первым числом записей .local/VERSIONS;
@@ -41,6 +46,23 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 QUESTION_SYNC = "Синхронизировать с облачной версией?"
 QUESTION_BACKUP = "Нужна локальная копия для отката изменений?"
+QUESTION_PUBLISH_REMAINING = "Опубликовать оставшиеся локальные изменения в облако?"
+SENT_LINK_PREFIX = "Отправлено, статус смотреть здесь:"
+FORBIDDEN_EXTENSIONS = {".pem", ".key", ".p12", ".pfx", ".cer", ".crt", ".jks"}
+VERSION_FILE_RE = re.compile(r"^(version|versions|hash)(\.|$)", re.IGNORECASE)
+SECRET_PATTERNS = [
+    (re.compile("gl" + r"pat-[A-Za-z0-9_-]{8,}"), "токен GitLab"),
+    (re.compile("gh" + r"p_[A-Za-z0-9]{20,}"), "токен GitHub"),
+    (re.compile(r"\b" + "sk" + r"-[A-Za-z0-9_-]{16,}"), "ключ sk-"),
+    (re.compile("AK" + r"IA[0-9A-Z]{16}"), "ключ AKIA"),
+    (re.compile(r"eyJ" + r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "JWT"),
+    (re.compile("Bea" + r"rer\s+[A-Za-z0-9._-]{16,}"), "Bearer-токен"),
+    (re.compile("-----BE" + r"GIN [A-Z ]*PRIVATE KEY-----"), "PEM-ключ"),
+    (re.compile(r"[A-Za-z0-9._%+-]{1,64}:" + r"[^/\s:@]{1,64}@" + r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+     "учётные данные в URL"),
+]
+ENV_VALUE_RE = re.compile(r"(?i)\b(?:" + "API" + r"_KEY|" + "TO" + r"KEN|PASS" + r"WORD|SEC" + r"RET)"
+                          r"\s*=\s*\S+")
 
 
 class ToolError(RuntimeError):
@@ -379,9 +401,8 @@ def cmd_check(project: Path, storage: Path, *, as_json: bool = False) -> int:
         )
         print(
             "Справка об изменениях: локальная копия изменена относительно облака. "
-            f"Предлагаю поднять локальный номер по решению тестировщика "
-            f"(qa sync-assets bump {item['key']}) и опубликовать изменения в облако, "
-            "подняв облачный номер."
+            "Публикация в облако выполняется по просьбе тестировщика через PR; "
+            "вопрос о публикации задаётся только после принятого PR при расхождении хешей."
         )
     return 0
 
@@ -499,11 +520,12 @@ def cmd_sync(project: Path, storage: Path, raw: str, *,
             agree = True
 
     if refuse:
-        new_local = local_num + 1
-        _update_version_for_sync(project, key, current_version, new_local)
+        # REQ-SYNC-026: первое число становится версией облака, второе не меняется;
+        # локальный номер при отказе не увеличивается, повторно та же версия не предлагается.
+        _update_version_for_sync(project, key, current_version, local_num)
         print(
-            f"Синхронизация отклонена: копия остаётся {key}, "
-            f"локальный номер увеличен до {new_local} ({current_version}-{new_local})."
+            f"Синхронизация отклонена: копия остаётся my-<имя> ({key}), локальный номер не изменён; "
+            f"в .local/VERSIONS записано {current_version}-{local_num}."
         )
         return 0
 
@@ -584,11 +606,30 @@ def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         raise ToolError(f"Не удалось запустить git: {exc}") from exc
 
 
-def _try_create_pr(repo: Path, branch: str, title: str, body: str) -> bool:
+def _extract_url(text: str) -> str:
+    m = re.search(r"https?://\S+", text)
+    return m.group(0).rstrip(".,;)") if m else ""
+
+
+def _remote_link(repo: Path, branch: str) -> str:
+    """Ссылка «статус смотреть здесь» по адресу удалённого репозитория."""
+    proc = _run_git(["remote", "get-url", "origin"], repo)
+    url = proc.stdout.strip() if proc.returncode == 0 else ""
+    if url:
+        if url.startswith("git@") and ":" in url:
+            host, path = url.split(":", 1)
+            url = f"https://{host[4:]}/{path}"
+        if url.endswith(".git"):
+            url = url[:-4]
+        return f"{url}/-/merge_requests/new?merge_request[source_branch]={branch}"
+    return f"{repo} (ветка {branch})"
+
+
+def _try_create_pr(repo: Path, branch: str, title: str, body: str) -> str | None:
     """Пытается создать PR/MR локальным клиентом, если он доступен.
 
-    В отсутствие клиента или сети ветка и копия уже готовы; человеку печатается
-    понятная инструкция. Секреты и токены инструмент не запрашивает и не выводит.
+    Возвращает ссылку на PR/MR (или None, если клиент недоступен).
+    Секреты и токены инструмент не запрашивает и не выводит.
     """
     if shutil.which("gh"):
         proc = subprocess.run(
@@ -599,7 +640,7 @@ def _try_create_pr(repo: Path, branch: str, title: str, body: str) -> bool:
         if proc.returncode == 0:
             if proc.stdout.strip():
                 print(proc.stdout.strip())
-            return True
+            return _extract_url(proc.stdout) or _remote_link(repo, branch)
         print(f"PR не создан автоматически: {proc.stderr.strip()[:200]}")
     if shutil.which("glab"):
         proc = subprocess.run(
@@ -611,18 +652,108 @@ def _try_create_pr(repo: Path, branch: str, title: str, body: str) -> bool:
         if proc.returncode == 0:
             if proc.stdout.strip():
                 print(proc.stdout.strip())
-            return True
+            return _extract_url(proc.stdout) or _remote_link(repo, branch)
         print(f"MR не создан автоматически: {proc.stderr.strip()[:200]}")
-    return False
+    return None
 
 
-def cmd_publish(project: Path, storage: Path, raw: str, *,
-                target: str | None, no_pr: bool) -> int:
-    kind, name = _parse_asset_arg(raw)
+def _validate_asset_folder(folder: Path, kind: str, name: str) -> list[str]:
+    """Машинные проверки перед публикацией (REQ-MIGR-024/035): без вывода значений."""
+    errors: list[str] = []
+    if not NAME_RE.match(name) or name != name.lower():
+        errors.append(
+            f"имя '{name}' не соответствует правилу: имя равно имени папки строчными буквами"
+        )
+    if not folder.is_dir():
+        errors.append(f"папка актива не найдена: {folder}")
+        return errors
+    for path in sorted((p for p in folder.rglob("*") if p.is_file()),
+                       key=lambda p: p.relative_to(folder).as_posix()):
+        relp = path.relative_to(folder).as_posix()
+        low_name = path.name.lower()
+        if low_name == ".env" or low_name.startswith(".env."):
+            errors.append(f"{relp}: запрещённый файл .env (секреты в склад не переносятся)")
+            continue
+        if path.suffix.lower() in FORBIDDEN_EXTENSIONS:
+            errors.append(f"{relp}: запрещённый файл ключа/сертификата")
+            continue
+        if VERSION_FILE_RE.match(path.name):
+            errors.append(f"{relp}: файл версии/хеша внутри папки актива недопустим")
+            continue
+        parts = set(path.relative_to(folder).parts)
+        if ".local" in parts or ".cache" in parts:
+            errors.append(f"{relp}: запрещённая папка .local/.cache")
+            continue
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            errors.append(f"{relp}: не удалось прочитать файл: {exc}")
+            continue
+        if b"\x00" in raw:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        for pattern, label in SECRET_PATTERNS:
+            if pattern.search(text):
+                errors.append(f"{relp}: похоже на секрет ({label}); значения не выводятся")
+                break
+        else:
+            if ENV_VALUE_RE.search(text):
+                errors.append(f"{relp}: похоже на значение секрета в переменной; значения не выводятся")
+    return errors
+
+
+def _state_path(project: Path, kind: str, base: str) -> Path:
+    return project / ".cache" / "publish" / f"{kind}__{base}.json"
+
+
+def _save_publish_state(project: Path, state: dict[str, object]) -> None:
+    path = _state_path(project, str(state["kind"]), str(state["base"]))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8", newline="\n")
+
+
+def _load_publish_state(project: Path, kind: str, base: str) -> dict[str, object] | None:
+    path = _state_path(project, kind, base)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _clear_publish_state(project: Path, kind: str, base: str) -> None:
+    path = _state_path(project, kind, base)
+    if path.is_file():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _publish_asset(
+    project: Path,
+    storage: Path,
+    kind: str,
+    name: str,
+    *,
+    target: str | None,
+    no_pr: bool,
+    why: str | None = None,
+) -> int:
     source = project / ".local" / kind / name
     if not source.is_dir():
-        raise ToolError(f"Папка локального актива не найдена: {source}.")
+        raise ToolError(f"Папка локального актива не найдена: {source}. Изменение начинается в .local.")
     base = name[3:] if name.startswith("my-") else name
+    if not base or not NAME_RE.match(base):
+        raise ToolError(
+            f"Недопустимое облачное имя '{base}'. Имя актива равно имени его папки строчными буквами."
+        )
     cloud_storage, _ = _read_cloud_versions(storage / "VERSIONS")
     cloud_project, _ = _read_cloud_versions(project / "VERSIONS")
     base_key = f"{kind}/{base}"
@@ -641,24 +772,48 @@ def cmd_publish(project: Path, storage: Path, raw: str, *,
         repo = storage
         dest = storage / kind / base
         dest_rel = f"{kind}/{base}"
+        cloud_versions = cloud_storage
     else:
         repo = project.parent  # git-репозиторий рабочего стола desktop
         dest = project / kind / base
         dest_rel = f"{project.name}/{kind}/{base}"
+        cloud_versions = cloud_project
+
+    occupied = base_key in cloud_versions or dest.exists()
+    errors = _validate_asset_folder(source, kind, name)
+    print("Результат проверок:")
+    if errors:
+        for err in errors:
+            print(f"FAIL REQ-MIGR-035 {kind}/{name} — {err}")
+        print("Проверка не пройдена: публикация остановлена, ничего не скопировано.")
+        return 1
+    print(f"  OK — имя {kind}/{base}, секреты и запрещённые файлы не найдены.")
+    if occupied:
+        print(
+            f"Имя {kind}/{base} уже занято в облаке ({target}): PR считается изменением "
+            "существующего объекта с подъёмом его версии; дубль имени не создаётся."
+        )
+    else:
+        print(f"  OK — новый актив {kind}/{base} в облаке ({target}).")
+    print("  OK — подъём номера в VERSIONS проверяет принимающий в PR (до merge).")
 
     if not (repo / ".git").exists():
         raise ToolError(
             f"Репозиторий не является git-клоном: {repo}. "
             "Публикация идёт через отдельную git-ветку и PR."
         )
-    if (repo / ".git").is_file():
-        # git worktree: .git может быть файлом
-        pass
 
     current_branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], repo)
     if current_branch.returncode != 0:
         raise ToolError(f"Не удалось определить текущую ветку репозитория: {current_branch.stderr.strip()}")
     branch = f"publish/{kind}-{base}-{time.strftime('%Y%m%d-%H%M%S')}"
+    existing_names = {line.strip() for line in _run_git(["branch", "--format=%(refname:short)"], repo).stdout.splitlines()}
+    suffix = 1
+    candidate_branch = branch
+    while candidate_branch in existing_names:
+        suffix += 1
+        candidate_branch = f"{branch}-{suffix}"
+    branch = candidate_branch
     checkout = _run_git(["checkout", "-b", branch], repo)
     if checkout.returncode != 0:
         raise ToolError(f"Не удалось создать git-ветку {branch}: {checkout.stderr.strip()}")
@@ -671,9 +826,11 @@ def cmd_publish(project: Path, storage: Path, raw: str, *,
     add = _run_git(["add", "--", dest_rel], repo)
     if add.returncode != 0:
         raise ToolError(f"Не удалось добавить папку в git: {add.stderr.strip()}")
+    message = f"Публикация {kind}/{base} из .local"
+    if why:
+        message += f": {why}"
     commit = _run_git(
-        ["-c", "user.name=Агент QA", "-c", "user.email=qa@local", "commit", "-m",
-         f"Публикация {kind}/{base} из .local"],
+        ["-c", "user.name=Агент QA", "-c", "user.email=qa@local", "commit", "-m", message],
         repo,
     )
     if commit.returncode != 0:
@@ -682,21 +839,312 @@ def cmd_publish(project: Path, storage: Path, raw: str, *,
     title = f"Публикация {kind}/{base}"
     body = (
         f"Папка {kind}/{base} скопирована из .local в {target}. "
-        "Облачный номер в VERSIONS поднимает принимающий PR."
+        "Облачный номер в VERSIONS поднимает принимающий PR (до merge)."
     )
+    if why:
+        body += f"\nЗачем: {why}"
     print(f"Папка скопирована: {source} -> {dest}")
     print(f"Создана отдельная git-ветка: {branch}")
+    print(f"Создан коммит: {message}")
+    link = _remote_link(repo, branch)
     if no_pr:
         print(f"PR не создавался (--no-pr). Создайте PR/MR для ветки {branch} в {repo}.")
-        return 0
-    if _try_create_pr(repo, branch, title, body):
-        print("PR создан.")
     else:
-        print(
-            f"Ветка и копия готовы. Автоматический клиент PR недоступен: "
-            f"создайте PR/MR для ветки {branch} в репозитории {repo} вручную."
-        )
+        url = _try_create_pr(repo, branch, title, body)
+        if url:
+            link = url
+            print("Создан запрос на слияние (merge request / PR).")
+        else:
+            print(
+                f"Ветка и копия готовы. Автоматический клиент PR недоступен: "
+                f"создайте PR/MR для ветки {branch} в репозитории {repo} вручную."
+            )
+    print(f"{SENT_LINK_PREFIX} {link}")
+    _save_publish_state(project, {
+        "kind": kind, "base": base, "source_name": name, "target": target,
+        "branch": branch, "link": link, "repo": str(repo),
+        "dest_rel": dest_rel, "why": why or "",
+    })
     return 0
+
+
+def cmd_publish(project: Path, storage: Path, raw: str, *,
+                target: str | None, no_pr: bool) -> int:
+    kind, name = _parse_asset_arg(raw)
+    return _publish_asset(project, storage, kind, name, target=target, no_pr=no_pr)
+
+
+def _remove_local_version(path: Path, key: str) -> None:
+    if not path.is_file():
+        return
+    lines = path.read_text(encoding="utf-8").splitlines()
+    kept: list[str] = []
+    for line in lines:
+        m = LOCAL_RE.match(line)
+        if m and f"{m.group(1)}/{m.group(2)}" == key:
+            continue
+        kept.append(line)
+    path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8", newline="\n")
+
+
+def _print_local_changes_summary(local_folder: Path, cloud_folder: Path) -> None:
+    local_files = _files_map(local_folder)
+    cloud_files = _files_map(cloud_folder)
+    print("Справка об изменениях (остались локальные доработки после подтверждения PR):")
+    for relp in sorted(set(local_files) | set(cloud_files)):
+        if relp not in local_files:
+            print(f"  - только в облаке: {relp}")
+        elif relp not in cloud_files:
+            print(f"  - только локально: {relp}")
+        else:
+            try:
+                same = local_files[relp].read_bytes() == cloud_files[relp].read_bytes()
+            except OSError:
+                same = False
+            if not same:
+                print(f"  - изменён локально: {relp}")
+
+
+def _cloud_version(project: Path, storage: Path, target: str, kind: str, base: str) -> int | None:
+    if target == "project":
+        entries, _ = _read_cloud_versions(project / "VERSIONS")
+    else:
+        entries, _ = _read_cloud_versions(storage / "VERSIONS")
+    item = entries.get(f"{kind}/{base}")
+    return int(item[2]) if item else None
+
+
+def cmd_resolve(
+    project: Path,
+    storage: Path,
+    raw: str,
+    *,
+    outcome: str,
+    pr_version: int | None,
+    publish_remaining: bool | None,
+    no_pr: bool,
+    target_override: str | None = None,
+) -> int:
+    """Последствия решения по PR (REQ-MIGR-031/032/043/044/045)."""
+    kind, name = _parse_asset_arg(raw)
+    base = name[3:] if name.startswith("my-") else name
+    state = _load_publish_state(project, kind, base) or {}
+    cloud_storage, _ = _read_cloud_versions(storage / "VERSIONS")
+    cloud_project, _ = _read_cloud_versions(project / "VERSIONS")
+    base_key = f"{kind}/{base}"
+    if target_override:
+        target = target_override
+    elif state.get("target") in ("storage", "project"):
+        target = str(state["target"])
+    elif base_key in cloud_project:
+        target = "project"
+    elif base_key in cloud_storage:
+        target = "storage"
+    else:
+        target = "storage"
+    if target not in ("storage", "project"):
+        raise ToolError("Цель публикации: storage или project.")
+    if target == "project":
+        repo = project.parent
+        dest = project / kind / base
+        dest_rel = f"{project.name}/{kind}/{base}"
+    else:
+        repo = storage
+        dest = storage / kind / base
+        dest_rel = f"{kind}/{base}"
+
+    if outcome == "rejected":
+        if dest.is_dir():
+            shutil.rmtree(dest)
+            if (repo / ".git").exists():
+                _run_git(["add", "-A", "--", dest_rel], repo)
+                _run_git(
+                    ["-c", "user.name=Агент QA", "-c", "user.email=qa@local", "commit", "-m",
+                     f"Отклонение PR: удалена скопированная папка {kind}/{base}"],
+                    repo,
+                )
+            print(f"PR отклонён: скопированная в цель папка {dest} удалена.")
+        else:
+            print(f"PR отклонён: скопированной папки в цели нет ({dest}).")
+        print(f"Локальная копия в .local осталась без изменений: {project / '.local' / kind / name}.")
+        _clear_publish_state(project, kind, base)
+        return 0
+
+    if outcome != "accepted":
+        raise ToolError("Решение по PR: accepted или rejected.")
+
+    if pr_version is None:
+        pr_version = _cloud_version(project, storage, target, kind, base)
+        if pr_version is None:
+            raise ToolError(
+                f"Не найдена версия облачного актива {kind}/{base} в VERSIONS ({target}). "
+                "Укажите версию согласованного PR: --version <N>."
+            )
+    if pr_version < 1:
+        raise ToolError("Версия согласованного PR должна быть положительным числом.")
+
+    preferred = str(state.get("source_name") or name)
+    candidates: list[str] = []
+    for cand in (preferred, f"my-{base}", base):
+        if cand not in candidates:
+            candidates.append(cand)
+    local_name: str | None = None
+    local_dir: Path | None = None
+    for cand in candidates:
+        folder = project / ".local" / kind / cand
+        if folder.is_dir():
+            local_name = cand
+            local_dir = folder
+            break
+
+    if local_dir is None or local_name is None:
+        print(
+            "PR принят. Связанной папки в .local нет — процесс завершён."
+        )
+        _clear_publish_state(project, kind, base)
+        return 0
+
+    local_versions_path = project / ".local" / "VERSIONS"
+    if dest.is_dir() and local_dir.is_dir() and _folders_equal(local_dir, dest):
+        shutil.rmtree(local_dir)
+        _remove_local_version(local_versions_path, f"{kind}/{local_name}")
+        print(
+            "PR принят. Хеши всей папки совпали: локальная копия "
+            f"{kind}/{local_name} удалена; запись <N>-1 не выставляется."
+        )
+        _clear_publish_state(project, kind, base)
+        return 0
+
+    _print_local_changes_summary(local_dir, dest)
+    final_name = f"my-{base}"
+    final_dir = project / ".local" / kind / final_name
+    if final_name != local_name:
+        if final_dir.exists():
+            raise ToolError(
+                f"Не удалось переименовать локальную копию в {final_name}: папка уже существует."
+            )
+        shutil.move(str(local_dir), str(final_dir))
+        _remove_local_version(local_versions_path, f"{kind}/{local_name}")
+        local_name = final_name
+        local_dir = final_dir
+    _write_local_version(local_versions_path, f"{kind}/{final_name}", f"{pr_version}-1")
+    print(
+        f"PR принят. Хеши расходятся: локальная копия остаётся {kind}/{final_name}; "
+        f"в .local/VERSIONS записано {kind}/{final_name} {pr_version}-1 "
+        "(N — версия согласованного PR, локальная версия — базовая 1; "
+        "локальный номер дополнительно не меняется)."
+    )
+    print(QUESTION_PUBLISH_REMAINING)
+    answer = publish_remaining
+    if answer is None:
+        answer = _ask_yes_no(QUESTION_PUBLISH_REMAINING)
+        if answer is None:
+            print(
+                "Ответ не получен: локальная копия оставлена как "
+                f"my-{base}; локальный номер не изменился."
+            )
+            _clear_publish_state(project, kind, base)
+            print(
+                "Проверка облачных версий выполняется отдельно — при следующем запуске "
+                "или по просьбе человека."
+            )
+            return 0
+    if answer:
+        code = _publish_asset(
+            project, storage, kind, final_name, target=target, no_pr=no_pr,
+            why="Оставшиеся локальные изменения после принятого PR",
+        )
+        print(
+            "Проверка облачных версий выполняется отдельно — при следующем запуске "
+            "или по просьбе человека."
+        )
+        return code
+    print(
+        f"Локальная копия оставлена как {kind}/{final_name}; локальный номер не изменился."
+    )
+    _clear_publish_state(project, kind, base)
+    print(
+        "Проверка облачных версий выполняется отдельно — при следующем запуске "
+        "или по просьбе человека."
+    )
+    return 0
+
+
+def _local_asset_list(project: Path) -> list[tuple[str, str]]:
+    result: list[tuple[str, str]] = []
+    for kind in KINDS:
+        base = project / ".local" / kind
+        if not base.is_dir():
+            continue
+        for child in sorted(base.iterdir(), key=lambda p: p.name):
+            if child.is_dir() and not child.name.startswith(".") and NAME_RE.match(child.name):
+                result.append((kind, child.name))
+    return result
+
+
+def cmd_offer(
+    project: Path,
+    storage: Path,
+    *,
+    asset: str | None,
+    why: str | None,
+    target: str,
+    no_pr: bool,
+) -> int:
+    """Сценарий для человека (REQ-MIGR-002/046/047): выбор → «зачем» → проверки → ссылка."""
+    assets = _local_asset_list(project)
+    print("Выберите из списка, что предлагаете:")
+    if not assets:
+        print("  (личных активов в .local нет)")
+        print("Нет личных активов для переезда на склад: добавьте актив в .local.")
+        return 1
+    for idx, (kind, name) in enumerate(assets, start=1):
+        print(f"  {idx}. {kind}/{name}")
+    if target == "storage":
+        print("Переезд на склад односторонний: только с рабочего стола на склад (пять видов активов).")
+
+    chosen_kind: str
+    chosen_name: str
+    if asset:
+        chosen_kind, chosen_name = _parse_asset_arg(asset)
+        if (chosen_kind, chosen_name) not in assets:
+            raise ToolError(
+                f"Актив {chosen_kind}/{chosen_name} не найден среди личных активов .local."
+            )
+        print(f"Выбран актив: {chosen_kind}/{chosen_name}")
+    elif sys.stdin.isatty():
+        try:
+            answer = input("Номер или <вид>/<имя>: ").strip()
+        except EOFError:
+            answer = ""
+        if answer.isdigit():
+            number = int(answer)
+            if number < 1 or number > len(assets):
+                raise ToolError("Нет актива с таким номером.")
+            chosen_kind, chosen_name = assets[number - 1]
+        else:
+            chosen_kind, chosen_name = _parse_asset_arg(answer)
+            if (chosen_kind, chosen_name) not in assets:
+                raise ToolError(f"Актив {chosen_kind}/{chosen_name} не найден в .local.")
+        print(f"Выбран актив: {chosen_kind}/{chosen_name}")
+    else:
+        raise ToolError("Выберите актив из списка: --asset <вид>/<имя>.")
+
+    if why is None and sys.stdin.isatty():
+        try:
+            why = input("Зачем предлагаете? (одна строка): ")
+        except EOFError:
+            why = ""
+    why_line = (why or "").strip()
+    if not why_line or len(why_line.splitlines()) > 1:
+        raise ToolError("Напишите одну строку «зачем»: --why \"...\".")
+    print(f"Зачем: {why_line}")
+
+    print("Шаг 3: результат проверок")
+    return _publish_asset(
+        project, storage, chosen_kind, chosen_name,
+        target=target, no_pr=no_pr, why=why_line,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -723,6 +1171,25 @@ def main(argv: list[str] | None = None) -> int:
     p_pub.add_argument("asset")
     p_pub.add_argument("--target", choices=["storage", "project"], default=None)
     p_pub.add_argument("--no-pr", action="store_true", help="только ветка и копия, без PR")
+    p_offer = sub.add_parser(
+        "offer", help="предложить личный актив на склад (выбор → «зачем» → проверки → ссылка)",
+    )
+    p_offer.add_argument("--asset", default=None, help="актив <вид>/<имя>; без него — выбор из списка")
+    p_offer.add_argument("--why", default=None, help="одна строка «зачем»")
+    p_offer.add_argument("--target", choices=["storage", "project"], default="storage")
+    p_offer.add_argument("--no-pr", action="store_true", help="только ветка и копия, без PR")
+    p_res = sub.add_parser("resolve", help="последствия решения по PR: отклонён или принят")
+    p_res.add_argument("asset")
+    p_res.add_argument("--rejected", action="store_true", help="PR отклонён")
+    p_res.add_argument("--accepted", action="store_true", help="PR принят")
+    p_res.add_argument("--version", type=int, default=None,
+                       help="версия согласованного PR (N для записи <N>-1)")
+    p_res.add_argument("--yes", dest="publish_remaining", action="store_true", default=None,
+                       help="согласие опубликовать оставшиеся локальные изменения")
+    p_res.add_argument("--no", dest="publish_remaining", action="store_false",
+                       help="отказ публиковать оставшиеся локальные изменения")
+    p_res.add_argument("--target", choices=["storage", "project"], default=None)
+    p_res.add_argument("--no-pr", action="store_true", help="при публикации не создавать PR автоматически")
 
     try:
         args = parser.parse_args(argv)
@@ -747,6 +1214,22 @@ def main(argv: list[str] | None = None) -> int:
         if command == "publish":
             return cmd_publish(project, storage, args.asset,
                                target=args.target, no_pr=args.no_pr)
+        if command == "offer":
+            return cmd_offer(
+                project, storage, asset=args.asset, why=args.why,
+                target=args.target, no_pr=args.no_pr,
+            )
+        if command == "resolve":
+            if args.rejected and args.accepted:
+                raise ToolError("Нельзя одновременно указать --rejected и --accepted.")
+            if not args.rejected and not args.accepted:
+                raise ToolError("Укажите решение по PR: --accepted или --rejected.")
+            outcome = "accepted" if args.accepted else "rejected"
+            return cmd_resolve(
+                project, storage, args.asset, outcome=outcome, pr_version=args.version,
+                publish_remaining=args.publish_remaining, no_pr=args.no_pr,
+                target_override=args.target,
+            )
         return 2
     except ToolError as exc:
         print(f"sync-assets: {exc}", file=sys.stderr)

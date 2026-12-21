@@ -842,7 +842,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "  python install.py --action \"Новый проект\" --project demo --path ./desktop --yes\n"
             "  python install.py --action \"Проверить\"\n"
             "  python install.py --verify\n"
-            "  python install.py --action \"Предложить на склад\" --asset skills/my-rules --target storage\n"
+            "  python install.py --action \"Предложить на склад\" --asset skills/my-rules --why \"общее правило\"\n"
             "  python install.py --copy-keys FROM_ПРОЕКТ KEYS TO_ПРОЕКТ\n"
         ),
     )
@@ -855,6 +855,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sklad", metavar="SKLAD_DIR", help="путь к складу для --verify")
     parser.add_argument("--asset", help="актив для «Предложить на склад»: <вид>/<имя>")
     parser.add_argument("--target", choices=["storage", "project"], help="цель публикации для «Предложить на склад»")
+    parser.add_argument("--why", help="одна строка «зачем» для «Предложить на склад»")
     parser.add_argument("--no-pr", action="store_true", help="при публикации не создавать PR автоматически")
     parser.add_argument("--copy-keys", nargs=3, metavar=("FROM", "KEYS", "TO"), dest="copy_keys",
                         help="перенести указанные ключи (через запятую) из .env одного стола в другой")
@@ -904,14 +905,15 @@ def _prompt_install_args(args: argparse.Namespace, action: str) -> tuple[str, st
 
 
 def _publish_action(args: argparse.Namespace) -> int:
-    if not args.asset:
-        print("Ошибка: укажите актив для публикации: --asset <вид>/<имя>. Например, skills/my-rules.")
-        return 2
     tool = SKLAD_ROOT / "tools" / "sync-assets" / "run.py"
     if not tool.is_file():
         print(f"Ошибка: инструмент публикации не найден ({tool}). Обратитесь к владельцам склада.")
         return 2
-    cmd = [sys.executable, str(tool), "publish", args.asset]
+    cmd = [sys.executable, str(tool), "offer"]
+    if args.asset:
+        cmd.extend(["--asset", args.asset])
+    if args.why:
+        cmd.extend(["--why", args.why])
     if args.target:
         cmd.extend(["--target", args.target])
     if args.no_pr:

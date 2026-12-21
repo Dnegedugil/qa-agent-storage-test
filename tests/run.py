@@ -1223,6 +1223,35 @@ WAVE3_AGENT_PHRASES = (
     ("REQ-SYNC-021", "отдельную ветку не создаёт"),
     ("REQ-SYNC-022", "копия для отката"),
     ("REQ-INST-023", "«Установить», «Новый проект», «Предложить на склад», «Проверить»"),
+    ("REQ-SYNC-025", "Локальный номер в `.local/VERSIONS` растёт автоматически при каждом локальном изменении"),
+    ("REQ-SYNC-026", "первое число записи становится равным версии облака, по которой было предложение, второе не меняется"),
+    ("REQ-SYNC-027", "Обнаружение локального изменения само по себе не повод задавать вопрос о синхронизации или предлагать публикацию"),
+)
+
+WAVE4_AGENT_PHRASES = (
+    ("REQ-MIGR-047", "Переезд на склад односторонний: только с рабочего стола на склад"),
+    ("REQ-MIGR-047", "переносятся личные активы пяти видов — памятки, инструменты, агенты, процессы и MCP-описания"),
+    ("REQ-MIGR-002", "выбрать из списка, что предлагает → написать одну строку «зачем» → посмотреть результат проверок → получить ссылку «отправлено, статус смотреть здесь»"),
+    ("REQ-MIGR-046", "помощник сам создаёт отдельную ветку, коммит и запрос на слияние (merge request)"),
+    ("REQ-MIGR-046", "запрета произносить слова «ветка», «коммит», «слияние» для помощника нет"),
+    ("REQ-MIGR-029", "Никогда не переносятся в облако `AGENTS.md` стола, `.env`, `.cache`, `docs`, `.local` целиком"),
+    ("REQ-MIGR-010", "прямое редактирование облачной памятки запрещено"),
+    ("REQ-MIGR-031", "Если PR отклонён, скопированная в цель папка удаляется, локальная копия в `.local` остаётся"),
+    ("REQ-MIGR-032", "папки нет — процесс завершён; хеши всей папки совпадают — удалить локальную копию; хеши расходятся — показать справку об изменениях"),
+    ("REQ-MIGR-043", "«Опубликовать оставшиеся локальные изменения в облако?»"),
+    ("REQ-MIGR-044", "записывается `<N>-1`, где `N` — версия согласованного PR, `1` — базовая локальная версия"),
+    ("REQ-MIGR-045", "сначала обрабатывается решение по PR (вопрос об оставшихся локальных изменениях), а проверка облачных версий с вопросом о синхронизации выполняется отдельно"),
+    ("REQ-MIGR-034", "Облачное имя принадлежит облаку (складу или рабочему столу `desktop`); локальная изменённая копия в `.local` носит имя `my-<имя>`"),
+    ("REQ-MIGR-036", "PR на имя, уже занятое в этом облаке, считается изменением существующего объекта с подъёмом версии; создание дубля имени не допускается"),
+    ("REQ-MIGR-024", "Имя актива равно имени его папки строчными буквами"),
+    ("REQ-MIGR-035", "При приёме PR машина проверяет отсутствие секретов и запрещённых файлов, формат имён и подъём номера версии в `VERSIONS`"),
+    ("REQ-MIGR-035", "человек проверяет наличие описания (зачем нужен и что делает) и обновление памятки, ссылающейся на инструмент"),
+    ("REQ-MIGR-016", "Правила доработки общих инструментов распространяются на памятки, агентов, процессы и MCP-описания"),
+    ("REQ-MIGR-041", "Предложить PR может любой, у кого есть доступ к репозиторию; merge в склад согласует только `Maintainer`, в репозиторий рабочего стола `desktop` — тестировщики проекта"),
+    ("REQ-MIGR-038", "Основная ветка защищена, прямой push запрещён; merge разрешён только при зелёных обязательных проверках CI и одобрении `Maintainer`"),
+    ("REQ-MIGR-039", "Сравнение идёт с merge-base через `git diff --name-status BASE...HEAD`"),
+    ("REQ-MIGR-042", "`FAIL <ID> <путь>:<строка> — причина`"),
+    ("REQ-MIGR-042", "Коды возврата: 0 — успех, 1 — провал проверок, 2 — ошибка запуска/окружения"),
 )
 
 
@@ -1753,11 +1782,11 @@ def check_wave3_sync(report: Report) -> None:
                 report.fail("REQ-SYNC-009", "tools/sync-assets/run.py", None,
                             "Проверка не показала справку/вопрос за пропущенные версии",
                             expected, out.strip()[:200])
-        if "agents/my-agent-base" not in out or "опубликовать" not in out \
-                or "поднять локальный номер" not in out:
-            report.fail("REQ-SYNC-012", "tools/sync-assets/run.py", None,
-                        "Проверка не обнаружила локальные изменения или не предложила публикацию",
-                        "agents/my-agent-base, предложение поднять номер и опубликовать", out.strip()[:200])
+        if "agents/my-agent-base" not in out or "по просьбе тестировщика" not in out \
+                or "только после принятого PR" not in out:
+            report.fail("REQ-SYNC-027", "tools/sync-assets/run.py", None,
+                        "Проверка не обнаружила локальные изменения или предлагает публикацию без просьбы",
+                        "agents/my-agent-base, публикация по просьбе тестировщика, вопрос только после принятого PR", out.strip()[:200])
         if "personal-skill" in out:
             report.fail("REQ-SYNC-014", "tools/sync-assets/run.py", None,
                         "Личная запись без облачной пары не должна участвовать в сверке",
@@ -1843,17 +1872,17 @@ def check_wave3_sync(report: Report) -> None:
         proc = _run_sync_tool(storage, project, ["sync", "skills/my-base", "--refuse"])
         out = proc.stdout + proc.stderr
         local_versions = read_text(project / ".local" / "VERSIONS") or ""
-        if proc.returncode != 0 or "skills/my-base 5-2" not in local_versions \
+        if proc.returncode != 0 or "skills/my-base 5-1" not in local_versions \
                 or not (project / ".local" / "skills" / "my-base").is_dir():
-            report.fail("REQ-SYNC-011", "tools/sync-assets/run.py", None,
-                        "Отказ от синхронизации не увеличил локальный номер или изменил имя копии",
-                        "skills/my-base 5-2 и папка my-base", f"код {proc.returncode}: {out.strip()[:160]}; {local_versions.strip()[:120]}")
+            report.fail("REQ-SYNC-026", "tools/sync-assets/run.py", None,
+                        "Отказ от синхронизации не обновил первое число записи или изменил локальный номер",
+                        "skills/my-base 5-1 и папка my-base", f"код {proc.returncode}: {out.strip()[:160]}; {local_versions.strip()[:120]}")
 
-        # Локальный номер растёт по решению тестировщика (REQ-SYNC-005).
+        # Локальный номер растёт автоматически при локальном изменении (REQ-SYNC-025).
         proc = _run_sync_tool(storage, project, ["bump", "skills/personal-skill"])
         bumped = read_text(project / ".local" / "VERSIONS") or ""
         if proc.returncode != 0 or "skills/personal-skill 3" not in bumped:
-            report.fail("REQ-SYNC-005", "tools/sync-assets/run.py", None,
+            report.fail("REQ-SYNC-025", "tools/sync-assets/run.py", None,
                         "Подъём локального номера по решению тестировщика не изменил .local/VERSIONS",
                         "skills/personal-skill 3",
                         f"код {proc.returncode}: {bumped.strip()[:160]}")
@@ -1978,20 +2007,38 @@ def check_base(report: Report, base: str) -> None:
                     "непустой diff", "изменений нет")
         return
 
+    changed_paths = {path_a for _, path_a, _ in changes} | {
+        path_b for _, _, path_b in changes if path_b
+    }
+
+    # Общий AGENTS.md склада в PR не включается (REQ-MIGR-041).
+    if "AGENTS.md" in changed_paths:
+        report.fail("REQ-MIGR-041", "AGENTS.md", None,
+                    "Общий AGENTS.md склада не включается в PR: его меняет только Maintainer лично",
+                    "AGENTS.md вне PR", "AGENTS.md изменён в PR")
+
     # VERSION строго больше версии из merge-base.
     current_version_text = read_text(SKLAD_ROOT / "VERSION") or ""
     base_version_proc = _git(["show", f"{merge_base}:VERSION"], SKLAD_ROOT)
-    if base_version_proc.returncode == 0:
-        base_version = base_version_proc.stdout.strip()
-        cur_m = VERSION_RE.match(current_version_text.strip())
-        base_m = VERSION_RE.match(base_version)
-        if cur_m and base_m:
-            cur_t = tuple(int(x) for x in cur_m.groups())
-            base_t = tuple(int(x) for x in base_m.groups())
-            if cur_t <= base_t:
-                report.fail("REQ-VER-008", "VERSION", 1,
-                            "VERSION в PR должен быть строго больше версии из merge-base",
-                            f"> {base_version}", current_version_text.strip())
+    base_version = base_version_proc.stdout.strip() if base_version_proc.returncode == 0 else ""
+    cur_m = VERSION_RE.match(current_version_text.strip())
+    base_m = VERSION_RE.match(base_version)
+    other_changes = changed_paths - {"VERSION"}
+    if other_changes and "VERSION" not in changed_paths:
+        report.fail("REQ-MIGR-039", "VERSION", None,
+                    "VERSION обязателен при любом изменении отслеживаемых файлов склада, кроме самого VERSION",
+                    "VERSION поднят в PR", "VERSION не изменён")
+    if not cur_m:
+        report.fail("REQ-VER-008", "VERSION", 1,
+                    "VERSION отсутствует или имеет неверный формат",
+                    "major.minor.patch", current_version_text.strip() or "файл отсутствует")
+    elif base_m:
+        cur_t = tuple(int(x) for x in cur_m.groups())
+        base_t = tuple(int(x) for x in base_m.groups())
+        if cur_t <= base_t:
+            report.fail("REQ-VER-008", "VERSION", 1,
+                        "VERSION в PR должен быть строго больше версии из merge-base",
+                        f"> {base_version}", current_version_text.strip())
 
     # VERSIONS: подъём версий изменённых активов.
     base_versions_proc = _git(["show", f"{merge_base}:VERSIONS"], SKLAD_ROOT)
@@ -2010,6 +2057,13 @@ def check_base(report: Report, base: str) -> None:
             m = re.match(r"^(skills|tools|agents|processes|mcp)/([^/]+)/", path)
             if m:
                 changed_folders.add(f"{m.group(1)}/{m.group(2)}")
+
+    # Изменение только VERSIONS без папки актива запрещено (REQ-MIGR-039).
+    versions_changed = "VERSIONS" in changed_paths and current_versions != base_versions
+    if versions_changed and not changed_folders:
+        report.fail("REQ-MIGR-039", "VERSIONS", None,
+                    "Изменение только VERSIONS без папки актива запрещено",
+                    "изменена папка актива", "изменён только VERSIONS")
 
     for key in sorted(current_folders - set(base_versions)):
         if current_versions.get(key) != "1":
@@ -2042,6 +2096,458 @@ def check_base(report: Report, base: str) -> None:
 
 
 # --------------------------------------------------------------------------
+# Волна 4: командный контур (REQ-MIGR)
+# --------------------------------------------------------------------------
+
+def _init_git_repos(storage: Path, desk: Path) -> None:
+    for repo in (storage, desk):
+        _git(["init", "-b", "main"], repo)
+        _git(["config", "user.name", "Тест"], repo)
+        _git(["config", "user.email", "test@local"], repo)
+        _git(["add", "-A"], repo)
+        _git(["commit", "-m", "Начальное состояние"], repo)
+
+
+def _make_wave4_fixture(tmp: Path, name: str) -> tuple[Path, Path, Path]:
+    base = tmp / name
+    storage, desk, project = _make_sync_fixture(base)
+    _init_git_repos(storage, desk)
+    _git(["remote", "add", "origin", "https://gitlab.example.com/team/storage.git"], storage)
+    return storage, desk, project
+
+
+def _run_gate_runner(copy_storage: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["QA_TESTS_SKIP_WAVE4"] = "1"
+    return subprocess.run(
+        [sys.executable, str(copy_storage / "tests" / "run.py"), *args],
+        cwd=str(copy_storage), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=180, env=env,
+    )
+
+
+def check_wave4(report: Report) -> None:
+    """REQ-MIGR-*: переезд на склад, публикация через PR, последствия, гейт."""
+    if os.environ.get("QA_TESTS_SKIP_WAVE4") == "1":
+        return
+    agents_text = read_text(SKLAD_ROOT / "AGENTS.md") or ""
+    for check_id, phrase in WAVE4_AGENT_PHRASES:
+        if phrase not in agents_text:
+            report.fail(check_id, "AGENTS.md", None,
+                        "Не зафиксировано правило волны 4", phrase, "правило не найдено")
+
+    howto = read_text(SKLAD_ROOT / "docs" / "how-to-start.md") or ""
+    for phrase in ("выбрать из списка", "зачем", "результат проверок",
+                   "отправлено, статус смотреть здесь", "merge request"):
+        if phrase.lower() not in howto.lower():
+            report.fail("REQ-MIGR-002", "docs/how-to-start.md", None,
+                        "Не описан сценарий переезда для человека", phrase, "не найдено")
+
+    tool_src = SKLAD_ROOT / "tools" / "sync-assets" / "run.py"
+    if not tool_src.is_file():
+        return
+    with tempfile.TemporaryDirectory(prefix="qa_wave4_") as tmp_str:
+        tmp = Path(tmp_str)
+
+        # 1. Сценарий для человека: список → «зачем» → проверки → ссылка (REQ-MIGR-002/046/047).
+        storage, desk, project = _make_wave4_fixture(tmp, "offer")
+        proc = _run_sync_tool(
+            storage, project,
+            ["offer", "--asset", "skills/personal-skill", "--why", "нужно команде", "--no-pr"],
+        )
+        out = proc.stdout + proc.stderr
+        if proc.returncode != 0:
+            report.fail("REQ-MIGR-002", "tools/sync-assets/run.py", None,
+                        "Сценарий переезда завершился ошибкой", "код 0",
+                        f"код {proc.returncode}: {out.strip()[:200]}")
+        for phrase in ("Выберите из списка", "нужно команде", "Результат проверок",
+                       "Отправлено, статус смотреть здесь:", "односторонний"):
+            if phrase not in out:
+                report.fail("REQ-MIGR-002", "tools/sync-assets/run.py", None,
+                            "Сценарий переезда не выполнил шаг", phrase, out.strip()[:240])
+        branch = _git(["branch", "--show-current"], storage).stdout.strip()
+        if branch in ("", "main"):
+            report.fail("REQ-MIGR-046", "tools/sync-assets/run.py", None,
+                        "Помощник не создал отдельную ветку на стороне склада",
+                        "отдельная ветка", branch)
+        if not (storage / "skills" / "personal-skill" / "SKILL.md").is_file():
+            report.fail("REQ-MIGR-047", "tools/sync-assets/run.py", None,
+                        "Личный актив не скопирован в склад", "папка в складе", "папки нет")
+        log = _git(["log", "--format=%s", "-n", "5"], storage).stdout
+        if "Публикация" not in log or "нужно команде" not in log:
+            report.fail("REQ-MIGR-046", "tools/sync-assets/run.py", None,
+                        "Коммит с намерением «зачем» не создан", "коммит с «Публикация ...: зачем»", log.strip()[:160])
+        if "Опубликовать оставшиеся локальные изменения в облако?" in out:
+            report.fail("REQ-MIGR-043", "tools/sync-assets/run.py", None,
+                        "Вопрос о публикации оставшихся изменений задан до решения по PR",
+                        "вопрос только после принятого PR", "задан при публикации")
+
+        # Запрет переноса AGENTS.md, .env, .cache, docs, .local (REQ-MIGR-029).
+        for bad in ("AGENTS.md", ".env", ".cache/file", "docs/project.md", ".local/skills/x"):
+            proc = _run_sync_tool(storage, project, ["publish", bad, "--no-pr"])
+            if proc.returncode == 0:
+                report.fail("REQ-MIGR-029", "tools/sync-assets/run.py", None,
+                            "Запрещённый объект принят для переноса в облако", "ненулевой код", bad)
+
+        # Секреты и неверное имя отклоняются до копирования (REQ-MIGR-024/035).
+        secret_value = "wave4secretvalue"
+        _write_test_file(
+            project / ".local" / "skills" / "secret-skill" / "SKILL.md",
+            "---\nname: secret-skill\ndescription: тест\n---\nПароль: " + "TO" + "KEN=" + secret_value + "\n",
+        )
+        proc = _run_sync_tool(
+            storage, project,
+            ["publish", "skills/secret-skill", "--target", "storage", "--no-pr"],
+        )
+        out = proc.stdout + proc.stderr
+        if proc.returncode == 0 or secret_value in out or (storage / "skills" / "secret-skill").exists():
+            report.fail("REQ-MIGR-035", "tools/sync-assets/run.py", None,
+                        "Проверка при приёме не отклонила секрет или вывела значение",
+                        "отказ без вывода значения",
+                        f"код {proc.returncode}; значение выведено: {secret_value in out}")
+        proc = _run_sync_tool(storage, project, ["publish", "skills/BadName", "--no-pr"])
+        if proc.returncode == 0:
+            report.fail("REQ-MIGR-024", "tools/sync-assets/run.py", None,
+                        "Имя актива не в нижнем регистре принято", "отказ", "код 0")
+
+        # 2. PR отклонён: копия в цели удалена, локальная осталась (REQ-MIGR-031/037).
+        for kind, local_name, content_name in (
+            ("skills", "reject-skill", "SKILL.md"),
+            ("tools", "reject-tool", "run.py"),
+            ("agents", "reject-agent", "agent.md"),
+            ("processes", "reject-process", "flow.md"),
+            ("mcp", "reject-mcp", "mcp.json"),
+        ):
+            folder = project / ".local" / kind / local_name
+            if kind == "mcp":
+                _write_test_file(folder / content_name, json.dumps(
+                    {"name": local_name, "url": "https://example.com/mcp", "tokenEnv": "TEST_TOKEN"}
+                ) + "\n")
+            else:
+                _write_test_file(folder / content_name, "local asset\n")
+            proc = _run_sync_tool(
+                storage, project,
+                ["publish", f"{kind}/{local_name}", "--target", "storage", "--no-pr"],
+            )
+            out = proc.stdout + proc.stderr
+            if proc.returncode != 0:
+                report.fail("REQ-MIGR-037", "tools/sync-assets/run.py", None,
+                            f"Актив вида {kind} не опубликован по общим правилам",
+                            "код 0", f"код {proc.returncode}: {out.strip()[:160]}")
+                continue
+            proc = _run_sync_tool(
+                storage, project,
+                ["resolve", f"{kind}/{local_name}", "--rejected"],
+            )
+            if proc.returncode != 0 or (storage / kind / local_name).exists() or not folder.is_dir():
+                report.fail("REQ-MIGR-031", "tools/sync-assets/run.py", None,
+                            f"Отклонение PR для {kind} не удалило копию в цели или удалило локальную",
+                            "копия в цели удалена, локальная осталась",
+                            f"код {proc.returncode}; цель: {(storage / kind / local_name).exists()}; local: {folder.is_dir()}")
+
+        # 3. Имя уже занято в облаке — изменение существующего объекта (REQ-MIGR-036).
+        proc = _run_sync_tool(
+            storage, project,
+            ["publish", "skills/my-base", "--target", "storage", "--no-pr"],
+        )
+        out = proc.stdout + proc.stderr
+        if proc.returncode != 0 or "считается изменением существующего объекта с подъёмом" not in out:
+            report.fail("REQ-MIGR-036", "tools/sync-assets/run.py", None,
+                        "PR на занятое имя не распознан как изменение существующего объекта",
+                        "сообщение об изменении существующего объекта", out.strip()[:200])
+        extra_dups = [p.name for p in (storage / "skills").iterdir()
+                      if p.is_dir() and p.name.startswith("base") and p.name != "base"]
+        if extra_dups:
+            report.fail("REQ-MIGR-036", "tools/sync-assets/run.py", None,
+                        "Создан дубль имени в облаке", "только skills/base", str(extra_dups))
+
+        # 4. PR принят, хеши совпали: локальная копия удалена, <N>-1 не пишется (REQ-MIGR-032/044).
+        storage, desk, project = _make_wave4_fixture(tmp, "accepted_equal")
+        _write_test_file(project / ".local" / "VERSIONS", "skills/equal-skill 1\n")
+        _write_test_file(project / ".local" / "skills" / "equal-skill" / "SKILL.md", "equal\n")
+        _run_sync_tool(storage, project, ["publish", "skills/equal-skill", "--no-pr"])
+        proc = _run_sync_tool(
+            storage, project, ["resolve", "skills/equal-skill", "--accepted", "--version", "2"],
+        )
+        out = proc.stdout + proc.stderr
+        local_versions = read_text(project / ".local" / "VERSIONS") or ""
+        if proc.returncode != 0 or (project / ".local" / "skills" / "equal-skill").exists() \
+                or "equal-skill 2-1" in local_versions or "Хеши всей папки совпали" not in out:
+            report.fail("REQ-MIGR-032", "tools/sync-assets/run.py", None,
+                        "Принятый PR с совпадающими хешами не удалил локальную копию",
+                        "копия удалена, запись <N>-1 не выставлена",
+                        f"код {proc.returncode}; {out.strip()[:180]}; {local_versions.strip()}")
+
+        # 5. PR принят, хеши расходятся, отказ: 4-1, my-<имя>, вопрос, локальный номер не растёт;
+        #    затем локальное изменение — 4-2 (REQ-MIGR-032/043/044/034).
+        storage, desk, project = _make_wave4_fixture(tmp, "accepted_diff_no")
+        _write_test_file(project / ".local" / "VERSIONS", "skills/remain-skill 1\n")
+        _write_test_file(project / ".local" / "skills" / "remain-skill" / "SKILL.md", "base\n")
+        _run_sync_tool(storage, project, ["publish", "skills/remain-skill", "--no-pr"])
+        _write_test_file(project / ".local" / "skills" / "remain-skill" / "SKILL.md", "base changed\n")
+        _write_test_file(project / ".local" / "skills" / "remain-skill" / "extra.txt", "extra\n")
+        proc = _run_sync_tool(
+            storage, project,
+            ["resolve", "skills/remain-skill", "--accepted", "--version", "4", "--no"],
+        )
+        out = proc.stdout + proc.stderr
+        local_versions = read_text(project / ".local" / "VERSIONS") or ""
+        if proc.returncode != 0:
+            report.fail("REQ-MIGR-043", "tools/sync-assets/run.py", None,
+                        "Обработка принятого PR с расхождением хешей завершилась ошибкой",
+                        "код 0", f"код {proc.returncode}: {out.strip()[:200]}")
+        if "Справка об изменениях" not in out or \
+                "Опубликовать оставшиеся локальные изменения в облако?" not in out:
+            report.fail("REQ-MIGR-043", "tools/sync-assets/run.py", None,
+                        "Нет обязательной справки или вопроса о публикации оставшихся изменений",
+                        "справка и вопрос", out.strip()[:240])
+        if "Синхронизировать с облачной версией?" in out:
+            report.fail("REQ-MIGR-045", "tools/sync-assets/run.py", None,
+                        "Вопрос о синхронизации задан в сценарии решения по PR",
+                        "вопрос о синхронизации отдельно", "задан в resolve")
+        if "skills/my-remain-skill 4-1" not in local_versions:
+            report.fail("REQ-MIGR-044", "tools/sync-assets/run.py", None,
+                        "При расхождении хешей не записано <N>-1", "skills/my-remain-skill 4-1",
+                        local_versions.strip())
+        if (project / ".local" / "skills" / "remain-skill").exists() \
+                or not (project / ".local" / "skills" / "my-remain-skill").is_dir():
+            report.fail("REQ-MIGR-034", "tools/sync-assets/run.py", None,
+                        "При отказе локальная копия не осталась my-<имя>", "my-remain-skill",
+                        "неверное имя копии")
+        _write_test_file(project / ".local" / "skills" / "my-remain-skill" / "SKILL.md", "next change\n")
+        _run_sync_tool(storage, project, ["bump", "skills/my-remain-skill"])
+        local_versions = read_text(project / ".local" / "VERSIONS") or ""
+        if "skills/my-remain-skill 4-2" not in local_versions:
+            report.fail("REQ-MIGR-044", "tools/sync-assets/run.py", None,
+                        "Локальное изменение не увеличило второе число записи", "4-2",
+                        local_versions.strip())
+
+        # 6. PR принят, хеши расходятся, согласие: PR в соответствующее облако (REQ-MIGR-043).
+        storage, desk, project = _make_wave4_fixture(tmp, "accepted_diff_yes")
+        _write_test_file(project / ".local" / "VERSIONS", "skills/yes-skill 1\n")
+        _write_test_file(project / ".local" / "skills" / "yes-skill" / "SKILL.md", "yes base\n")
+        _run_sync_tool(storage, project, ["publish", "skills/yes-skill", "--no-pr"])
+        branch_before = _git(["branch", "--show-current"], storage).stdout.strip()
+        _write_test_file(project / ".local" / "skills" / "yes-skill" / "SKILL.md", "yes changed\n")
+        proc = _run_sync_tool(
+            storage, project,
+            ["resolve", "skills/yes-skill", "--accepted", "--version", "3", "--yes", "--no-pr"],
+        )
+        out = proc.stdout + proc.stderr
+        local_versions = read_text(project / ".local" / "VERSIONS") or ""
+        branch_after = _git(["branch", "--show-current"], storage).stdout.strip()
+        if proc.returncode != 0 or "Отправлено, статус смотреть здесь:" not in out \
+                or branch_after == branch_before:
+            report.fail("REQ-MIGR-043", "tools/sync-assets/run.py", None,
+                        "При согласии не создан PR в соответствующее облако с оставшимися изменениями",
+                        "новая ветка, PR и ссылка", f"код {proc.returncode}; {out.strip()[:200]}")
+        if "skills/my-yes-skill 3-1" not in local_versions:
+            report.fail("REQ-MIGR-044", "tools/sync-assets/run.py", None,
+                        "Согласие по вопросу публикации изменило локальный номер", "3-1",
+                        local_versions.strip())
+
+        # 6a. Согласие на публикацию оставшихся изменений в облако проекта (REQ-MIGR-043).
+        storage, desk, project = _make_wave4_fixture(tmp, "accepted_diff_yes_project")
+        _write_test_file(project / ".local" / "VERSIONS", "skills/proj-yes 1\n")
+        _write_test_file(project / ".local" / "skills" / "proj-yes" / "SKILL.md", "proj base\n")
+        _run_sync_tool(storage, project, ["publish", "skills/proj-yes", "--target", "project", "--no-pr"])
+        _write_test_file(project / ".local" / "skills" / "proj-yes" / "SKILL.md", "proj changed\n")
+        proc = _run_sync_tool(
+            storage, project,
+            ["resolve", "skills/proj-yes", "--accepted", "--version", "2", "--yes", "--no-pr",
+             "--target", "project"],
+        )
+        out = proc.stdout + proc.stderr
+        local_versions = read_text(project / ".local" / "VERSIONS") or ""
+        if proc.returncode != 0 or "Отправлено, статус смотреть здесь:" not in out \
+                or "skills/my-proj-yes 2-1" not in local_versions:
+            report.fail("REQ-MIGR-043", "tools/sync-assets/run.py", None,
+                        "Согласие на публикацию оставшихся изменений в облако проекта не выполнено",
+                        "PR в проект и запись 2-1", f"код {proc.returncode}; {out.strip()[:200]}; {local_versions.strip()}")
+
+        # 7. Принят PR, связанной папки нет — процесс завершён (REQ-MIGR-032).
+        storage, desk, project = _make_wave4_fixture(tmp, "accepted_none")
+        _write_test_file(project / ".local" / "skills" / "gone-skill" / "SKILL.md", "gone\n")
+        _run_sync_tool(storage, project, ["publish", "skills/gone-skill", "--no-pr"])
+        shutil.rmtree(project / ".local" / "skills" / "gone-skill")
+        proc = _run_sync_tool(
+            storage, project, ["resolve", "skills/gone-skill", "--accepted", "--version", "1"],
+        )
+        out = proc.stdout + proc.stderr
+        if proc.returncode != 0 or "Связанной папки в .local нет — процесс завершён" not in out:
+            report.fail("REQ-MIGR-032", "tools/sync-assets/run.py", None,
+                        "Принятый PR без связанной папки не завершил процесс",
+                        "сообщение о завершении", out.strip()[:200])
+
+        # 8. Приоритет: сначала решение по PR, проверка версий — отдельно (REQ-MIGR-045).
+        storage, desk, project = _make_wave4_fixture(tmp, "priority")
+        _write_test_file(project / ".local" / "VERSIONS",
+                         "skills/priority-skill 1\nskills/my-base 2-1\n")
+        _write_test_file(project / ".local" / "skills" / "priority-skill" / "SKILL.md", "p1\n")
+        _run_sync_tool(storage, project, ["publish", "skills/priority-skill", "--no-pr"])
+        _write_test_file(project / ".local" / "skills" / "priority-skill" / "SKILL.md", "p2\n")
+        proc = _run_sync_tool(
+            storage, project,
+            ["resolve", "skills/priority-skill", "--accepted", "--version", "2", "--no"],
+        )
+        out = proc.stdout + proc.stderr
+        if "Опубликовать оставшиеся локальные изменения в облако?" not in out \
+                or "Синхронизировать с облачной версией?" in out:
+            report.fail("REQ-MIGR-045", "tools/sync-assets/run.py", None,
+                        "Приоритет сценариев нарушен: проверка версий смешана с решением по PR",
+                        "сначала решение по PR", out.strip()[:220])
+        chk = _run_sync_tool(storage, project, ["check"])
+        chk_out = chk.stdout + chk.stderr
+        if "Синхронизировать с облачной версией?" not in chk_out:
+            report.fail("REQ-MIGR-045", "tools/sync-assets/run.py", None,
+                        "Проверка облачных версий отдельно не задала вопрос о синхронизации",
+                        "вопрос при отдельной проверке", chk_out.strip()[:220])
+
+        # 9. Гейт поставки: отчёт, JSON, коды возврата, diff-правила (REQ-MIGR-038/039/041/042).
+        gate_storage = tmp / "gate_storage"
+        try:
+            shutil.copytree(
+                SKLAD_ROOT, gate_storage,
+                ignore=shutil.ignore_patterns(".git", "__pycache__", ".local", ".cache"),
+            )
+        except OSError as exc:
+            report.fail("REQ-MIGR-038", "tests/run.py", None,
+                        f"Не удалось подготовить копию склада для проверки гейта: {exc}",
+                        "копия создана", "ошибка")
+        else:
+            _git(["init", "-b", "main"], gate_storage)
+            _git(["config", "user.name", "Тест"], gate_storage)
+            _git(["config", "user.email", "test@local"], gate_storage)
+            _git(["add", "-A"], gate_storage)
+            _git(["commit", "-m", "База"], gate_storage)
+
+            def commit_pr(branch_name: str) -> None:
+                _git(["checkout", "-B", branch_name, "main"], gate_storage)
+                _git(["add", "-A"], gate_storage)
+                _git(["commit", "-m", "PR"], gate_storage)
+
+            # Только VERSIONS и VERSION — запрещено (REQ-MIGR-039).
+            _git(["checkout", "-B", "case-versions-only", "main"], gate_storage)
+            _write_test_file(gate_storage / "VERSIONS",
+                             (read_text(gate_storage / "VERSIONS") or "").replace(
+                                 "skills/env-check 1", "skills/env-check 2", 1))
+            _write_test_file(gate_storage / "VERSION", "9.9.9\n")
+            commit_pr("case-versions-only")
+            jproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                payload = json.loads(jproc.stdout)
+            except Exception:  # noqa: BLE001
+                payload = None
+            if jproc.returncode != 1 or not isinstance(payload, dict) or payload.get("ok") is not False:
+                report.fail("REQ-MIGR-042", "tests/run.py", None,
+                            "Режим --json не вернул провал с кодом 1",
+                            "код 1 и ok=false", f"код {jproc.returncode}; {jproc.stdout[:160]}")
+            if isinstance(payload, dict):
+                failures = payload.get("failures") or []
+                found_versions = any(
+                    f.get("id") == "REQ-MIGR-039" and f.get("path") == "VERSIONS"
+                    and "только VERSIONS" in str(f.get("reason", ""))
+                    for f in failures if isinstance(f, dict)
+                )
+                if not found_versions:
+                    report.fail("REQ-MIGR-039", "tests/run.py", None,
+                                "Гейт не отклонил изменение только VERSIONS без папки актива",
+                                "провал REQ-MIGR-039 для VERSIONS", str(failures)[:200])
+                required_fields = {"id", "path", "line", "reason", "expected", "got"}
+                if failures and not required_fields.issubset(set(failures[0].keys())):
+                    report.fail("REQ-MIGR-042", "tests/run.py", None,
+                                "JSON отчёта не содержит обязательные поля провала",
+                                str(sorted(required_fields)), str(sorted(failures[0].keys())))
+            tproc = _run_gate_runner(gate_storage, ["--base", "main"])
+            tout = tproc.stdout + tproc.stderr
+            if tproc.returncode != 1 or "FAIL REQ-MIGR-039 VERSIONS" not in tout or " — " not in tout:
+                report.fail("REQ-MIGR-042", "tests/run.py", None,
+                            "Текстовый отчёт не соответствует формату FAIL <ID> <путь>:<строка> — причина",
+                            "FAIL REQ-MIGR-039 VERSIONS ... — ...", tout.strip()[:200])
+
+            # Секрет в файле: провал без вывода значения.
+            _git(["checkout", "-B", "case-secret", "main"], gate_storage)
+            gate_secret = "gatesecretvalue"
+            _write_test_file(gate_storage / ".env", "TO" + "KEN=" + gate_secret + "\n")
+            _write_test_file(gate_storage / "VERSION", "9.9.9\n")
+            commit_pr("case-secret")
+            sproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            if sproc.returncode != 1 or gate_secret in (sproc.stdout + sproc.stderr):
+                report.fail("REQ-MIGR-042", "tests/run.py", None,
+                            "Гейт не отклонил запрещённый файл или вывел значение секрета",
+                            "провал без значения", f"код {sproc.returncode}")
+            try:
+                (gate_storage / ".env").unlink()
+            except OSError:
+                pass
+
+            # Общий AGENTS.md склада в PR не включается (REQ-MIGR-041).
+            _git(["checkout", "-B", "case-agents", "main"], gate_storage)
+            _write_test_file(gate_storage / "AGENTS.md",
+                             (read_text(gate_storage / "AGENTS.md") or "") + "\n<!-- pr -->\n")
+            _write_test_file(gate_storage / "VERSION", "9.9.9\n")
+            commit_pr("case-agents")
+            aproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                apayload = json.loads(aproc.stdout)
+            except Exception:  # noqa: BLE001
+                apayload = None
+            if aproc.returncode != 1 or not isinstance(apayload, dict) or not any(
+                f.get("id") == "REQ-MIGR-041" for f in apayload.get("failures", [])
+                if isinstance(f, dict)
+            ):
+                report.fail("REQ-MIGR-041", "tests/run.py", None,
+                            "Гейт не отклонил PR с изменением общего AGENTS.md склада",
+                            "провал REQ-MIGR-041", aproc.stdout.strip()[:180])
+
+            # Нет роста VERSION при изменении файлов склада (REQ-MIGR-039).
+            _git(["checkout", "-B", "case-version", "main"], gate_storage)
+            skill_path = gate_storage / "skills" / "getting-started" / "SKILL.md"
+            _write_test_file(skill_path, (read_text(skill_path) or "") + "\nДополнение.\n")
+            _write_test_file(gate_storage / "VERSIONS",
+                             (read_text(gate_storage / "VERSIONS") or "").replace(
+                                 "skills/getting-started 3", "skills/getting-started 4", 1))
+            commit_pr("case-version")
+            vproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                vpayload = json.loads(vproc.stdout)
+            except Exception:  # noqa: BLE001
+                vpayload = None
+            if vproc.returncode != 1 or not isinstance(vpayload, dict) or not any(
+                f.get("id") == "REQ-MIGR-039" and "VERSION обязателен" in str(f.get("reason", ""))
+                for f in vpayload.get("failures", []) if isinstance(f, dict)
+            ):
+                report.fail("REQ-MIGR-039", "tests/run.py", None,
+                            "Гейт не отклонил изменение файлов склада без роста VERSION",
+                            "провал REQ-MIGR-039 о VERSION", vproc.stdout.strip()[:180])
+
+            # Корректный PR: изменён актив +1, VERSION вырос — гейт зелёный (REQ-MIGR-038).
+            _git(["checkout", "-B", "case-valid", "main"], gate_storage)
+            _write_test_file(skill_path, (read_text(skill_path) or "") + "\nДополнение.\n")
+            _write_test_file(gate_storage / "VERSIONS",
+                             (read_text(gate_storage / "VERSIONS") or "").replace(
+                                 "skills/getting-started 3", "skills/getting-started 4", 1))
+            _write_test_file(gate_storage / "VERSION", "9.9.9\n")
+            commit_pr("case-valid")
+            okproc = _run_gate_runner(gate_storage, ["--base", "main", "--json"])
+            try:
+                okpayload = json.loads(okproc.stdout)
+            except Exception:  # noqa: BLE001
+                okpayload = None
+            if okproc.returncode != 0 or not isinstance(okpayload, dict) or okpayload.get("ok") is not True:
+                report.fail("REQ-MIGR-038", "tests/run.py", None,
+                            "Корректный PR не прошёл гейт",
+                            "код 0 и ok=true", f"код {okproc.returncode}; {okproc.stdout[:200]}")
+
+            # Ошибка запуска/окружения — код 2 (REQ-MIGR-042).
+            badproc = _run_gate_runner(gate_storage, ["--base", "no-such-ref", "--json"])
+            if badproc.returncode != 2:
+                report.fail("REQ-MIGR-042", "tests/run.py", None,
+                            "Ошибка базы PR не вернула код 2",
+                            "код 2", f"код {badproc.returncode}")
+
+
+# --------------------------------------------------------------------------
 # Запуск и отчёт
 # --------------------------------------------------------------------------
 
@@ -2049,9 +2555,7 @@ def render_text(report: Report, base: str | None) -> str:
     lines: list[str] = []
     for finding in report.failures + report.warnings:
         prefix = "FAIL" if finding.severity == "FAIL" else "WARN"
-        line = f"{prefix} {finding.id} {finding.path}"
-        if finding.line is not None:
-            line += f":{finding.line}"
+        line = f"{prefix} {finding.id} {finding.path}:{finding.line if finding.line is not None else 1}"
         line += f" — {finding.reason}"
         if finding.expected or finding.got:
             line += f"; ожидалось: {finding.expected}; получено: {finding.got}"
@@ -2126,6 +2630,7 @@ def main(argv: list[str] | None = None) -> int:
         check_wave3_install(report)
         check_wave3_launcher(report)
         check_wave3_sync(report)
+        check_wave4(report)
         if args.base:
             check_base(report, args.base)
     except RunnerError as exc:
